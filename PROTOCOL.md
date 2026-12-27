@@ -77,7 +77,9 @@ When you tap a list row on the X4: `{"t":"event","app":"ai","item":"work"}`.
 
 ## Device behavior
 
-- Buttons: Left and Right move the selection or turn pages. Left on a page's left half goes back a page. Home goes back. Tapping a row opens it.
+- Buttons: Left and Right move the selection or turn pages. Left on a page's left half goes back a page. Tapping a row opens it.
+- Back: the home pad or a swipe right goes back one level.
+- Power: a click sleeps (the power button wakes it). Hold 1.5 s or more, then release, to power off. On USB power the device stays on and sleeps instead.
 - Reading progress is saved per book on the SD card.
 - Books and apps stay usable when the phone is not connected.
 - The Status screen shows the boot reset reason, the last BLE disconnect reason, battery, SD, and book count.
