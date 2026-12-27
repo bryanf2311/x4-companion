@@ -282,7 +282,8 @@ int main(int, char** argv) {
   linkUp = true; connectFlag = true; run(100);
   home(); run(100);
   step("Store lists the catalog", View::Store, [] { tap(200, rowY(1, kL)); });
-  check(catalogCount == 1 && !strcmp(catalogState(catalog[0]), "Install"), "Hello World is offered");
+  check(catalogCount >= 1 && !strcmp(catalog[0].id, "hello") && !strcmp(catalogState(catalog[0]), "Install"),
+        "Hello World is offered");
   shot("15-store");
   step("selecting installs it", View::Store, [] { tap(200, rowY(0, kS)); });
   check(installedCount == 1 && !strcmp(catalogState(catalog[0]), "Installed"), "installed and signature accepted");

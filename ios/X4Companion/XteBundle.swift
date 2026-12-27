@@ -24,7 +24,9 @@ struct AppManifest: Decodable {
     let name: String
     let version: String
     let type: String
+    let description: String?
     let permissions: [String]?
+    let secrets: [AppSecret]?
 }
 
 /// A verified `.xte` bundle: a STORED zip followed by its signature.
@@ -33,6 +35,8 @@ struct XteBundle {
 
     let manifest: AppManifest
     let phoneScript: String?
+    /// icon.bin: width and height (uint16 each), then 1-bit rows.
+    let icon: Data?
 
     init(data: Data) throws {
         let bytes = [UInt8](data)
@@ -56,6 +60,7 @@ struct XteBundle {
         guard let manifestData = entries["manifest.json"] else { throw XteError.invalid("no manifest.json") }
         manifest = try JSONDecoder().decode(AppManifest.self, from: manifestData)
         guard Self.validID(manifest.id) else { throw XteError.invalid("bad app id") }
+        icon = entries["icon.bin"]
         phoneScript = entries["phone.js"].flatMap { String(data: $0, encoding: .utf8) }
     }
 

@@ -23,7 +23,7 @@ struct StoreIndex: Decodable {
 }
 
 /// An app on the X4, from the `apps` request.
-struct InstalledApp: Identifiable {
+struct InstalledApp: Codable, Equatable, Identifiable {
     let id: String
     let version: String
     let name: String
@@ -36,8 +36,8 @@ enum StoreError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .noURL: return "set the store URL first"
-        case .http(let code): return "store returned HTTP \(code)"
+        case .noURL: return "No store address yet. Connect to the X4 once and it fills in by itself, or type it in Settings."
+        case .http(let code): return "The store answered with an error (HTTP \(code))."
         case .message(let text): return text
         }
     }

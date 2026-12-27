@@ -1,112 +1,45 @@
 import SwiftUI
 
 struct StoreTab: View {
-    @ObservedObject var state: AppState
-    @ObservedObject var ble: BLEClient
+    @EnvironmentObject private var state: AppState
 
     var body: some View {
-        NavigationView {
-            Form {
-                if let error = state.storeError {
-                    Section {
-                        Text(error).font(.footnote).foregroundStyle(.red)
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 10) {
+                    if let error = state.storeError {
+                        Text(error).font(.subheadline).foregroundStyle(Theme.bad).card()
                     }
-                }
-                firmwareSection
-                if !ble.isReady {
-                    Section {
-                        Text("Connect to the X4 on the Device tab to send apps over Bluetooth. No Wi-Fi is needed on the X4.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                }
-                Section("Apps") {
                     if let apps = state.storeIndex?.apps {
+                        if apps.isEmpty {
+                            Text("The store has no apps yet.").foregroundStyle(Theme.muted).card()
+                        }
                         ForEach(apps) { app in
-                            row(app)
+                            NavigationLink(value: Route.app(app.id)) { row(app) }.buttonStyle(.plain)
                         }
-                    } else {
-                        Text("Set the store URL in Settings, then pull to refresh.")
-                            .foregroundStyle(.secondary)
+                    } else if state.storeError == nil {
+                        ProgressView().padding(.top, 60)
                     }
                 }
-                if !otherApps.isEmpty {
-                    Section("Also on the X4") {
-                        ForEach(otherApps) { app in
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("\(app.name) \(app.version)")
-                                installedButtons(app.id)
-                            }
-                        }
-                    }
-                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
             }
+            .page()
             .navigationTitle("Store")
-            .toolbar {
-                Button("Refresh") {
-                    Task { await state.refreshStore() }
-                }
-            }
             .refreshable { await state.refreshStore() }
-            .task { await state.refreshStore() }
-        }
-    }
-
-    private var otherApps: [InstalledApp] {
-        let listed = Set(state.storeIndex?.apps.map { $0.id } ?? [])
-        return state.installed.filter { !listed.contains($0.id) }
-    }
-
-    private var firmwareSection: some View {
-        Section("Firmware") {
-            LabeledContent("On the X4", value: ble.hello?.fw ?? "unknown")
-            if let firmware = state.storeIndex?.firmware {
-                LabeledContent("In the store", value: firmware.version)
-                if let notes = firmware.notes, !notes.isEmpty {
-                    Text(notes).font(.footnote)
-                }
-            }
-            Button("Open update screen on X4") {
-                Task { await state.updateFirmware() }
-            }
-            .disabled(!ble.isReady)
+            .routes(state)
         }
     }
 
     private func row(_ app: StoreApp) -> some View {
-        let current = state.installed.first { $0.id == app.id }
-        return VStack(alignment: .leading, spacing: 6) {
-            Text("\(app.name) \(app.version)").font(.headline)
-            if let description = app.description {
-                Text(description).font(.footnote).foregroundStyle(.secondary)
-            }
-            if let current {
-                Text("Installed: \(current.version)").font(.caption)
-            }
-            if state.installingID == app.id {
-                ProgressView(value: state.installProgress)
-            } else if current?.version != app.version {
-                Button(current == nil ? "Send to X4" : "Update on X4") {
-                    Task { await state.install(app) }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!ble.isReady || state.installingID != nil)
-            }
-            if current != nil {
-                installedButtons(app.id)
-            }
+        let current = state.installedApp(app.id)
+        let detail: String
+        if let current {
+            detail = current.version == app.version ? "Installed" : "Update to \(app.version)"
+        } else {
+            detail = app.description ?? "Version \(app.version)"
         }
-    }
-
-    private func installedButtons(_ id: String) -> some View {
-        HStack {
-            Button("Open") {
-                Task { await state.runApp(id: id) }
-            }
-            Button("Uninstall", role: .destructive) {
-                Task { await state.uninstall(id: id) }
-            }
-        }
-        .buttonStyle(.bordered)
-        .disabled(!ble.isReady)
+        return AppRow(name: app.name, detail: detail, icon: state.details[app.id]?.icon,
+                      attention: current != nil && current?.version != app.version)
     }
 }

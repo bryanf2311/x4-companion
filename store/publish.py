@@ -67,8 +67,15 @@ def check(folder):
         bad("version may only use letters, digits, . _ -")
     if m.get("type") not in ("device", "phone") or m.get("api") != 1:
         bad('type must be "device" or "phone", and api must be 1')
-    if set(m.get("permissions", [])) - {"storage", "phone", "net"}:
-        bad("permissions are storage, phone and net")
+    if set(m.get("permissions", [])) - {"storage", "phone", "net", "books"}:
+        bad("permissions are storage, phone, net and books")
+    for s in m.get("secrets", []):
+        if not isinstance(s, dict) or not re.fullmatch(r"[a-z0-9_]{1,24}", str(s.get("key", ""))):
+            bad('secrets need a "key" of a-z 0-9 _ (24 characters at most)')
+        if not isinstance(s.get("label"), str) or not s["label"] or len(s["label"].encode()) > 40:
+            bad("each secret needs a label of 1 to 40 bytes")
+        if not isinstance(s.get("visible", False), bool) or not isinstance(s.get("help", ""), str):
+            bad('"visible" must be true or false, and "help" must be text')
     if len((folder / "manifest.json").read_bytes()) > 1024:
         bad("manifest.json is larger than 1 KB")
     needed = ["main.lua", "icon.bin"] + (["phone.js"] if m["type"] == "phone" else [])

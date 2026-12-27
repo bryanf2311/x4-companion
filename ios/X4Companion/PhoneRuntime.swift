@@ -8,6 +8,7 @@ final class PhoneRuntime {
     let version: String
 
     private let permissions: Set<String>
+    private let secretKeys: Set<String>
     private let context: JSContext
     private var hooks: JSValue?
     private var alive = true
@@ -30,6 +31,10 @@ final class PhoneRuntime {
           var n = next++;
           callbacks[n] = callback;
           native.fetch(n, String(url), JSON.stringify(options || {}));
+        },
+        secret: function (key) {
+          var s = native.secret(String(key));
+          return s === null || s === undefined ? null : s;
         },
         storage: {
           get: function (key) {
@@ -64,6 +69,7 @@ final class PhoneRuntime {
         id = bundle.manifest.id
         version = bundle.manifest.version
         permissions = Set(bundle.manifest.permissions ?? [])
+        secretKeys = Set((bundle.manifest.secrets ?? []).map { $0.key })
         self.send = send
         self.log = log
 
@@ -119,6 +125,11 @@ final class PhoneRuntime {
             values[key] = json.isEmpty ? nil : json
             UserDefaults.standard.set(values, forKey: self.storageKey)
         }
+        let secretBlock: @convention(block) (String) -> String? = { [weak self] key in
+            guard let self, self.secretKeys.contains(key) else { return nil }
+            return AppSecrets.get(app: self.id, key: key)
+        }
+        native.setObject(unsafeBitCast(secretBlock, to: AnyObject.self), forKeyedSubscript: "secret" as NSString)
         let fetchBlock: @convention(block) (Int, String, String) -> Void = { [weak self] number, url, options in
             self?.fetch(number, url, options)
         }

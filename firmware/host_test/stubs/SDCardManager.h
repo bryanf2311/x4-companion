@@ -39,7 +39,10 @@ struct SdStub {
       std::sort(r.list.begin(), r.list.end());
       r.ok = true;
     } else {
-      r.f = fopen(r.p.c_str(), (flags & O_WRONLY) ? "wb" : "rb");
+      const char* mode = "rb";
+      if (flags & O_APPEND) mode = "ab";
+      else if (flags & O_WRONLY) mode = "wb";
+      r.f = fopen(r.p.c_str(), mode);
       r.ok = r.f != nullptr;
     }
     return r;

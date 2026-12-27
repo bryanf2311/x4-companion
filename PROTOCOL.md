@@ -56,7 +56,7 @@ A legacy line `{"app":"id","title":"...","body":"..."}` (no `t`) is treated as a
 `{"t":"rm","id":"chat"}` removes an app.
 
 ### `file`: send a book
-Books are stored under `/books/` on the SD card. Only `.txt` and `.md` names are accepted, up to 4 MB.
+The iPhone app turns EPUB files into plain text before sending. Books are stored under `/books/` on the SD card. Only `.txt` and `.md` names are accepted, up to 4 MB.
 
 1. `{"t":"file","op":"begin","name":"book.txt","size":12345}`
 2. Repeat `{"t":"file","op":"data","b64":"<base64 of up to 384 raw bytes>"}`, waiting for each `{"ok":true,"got":N}`
@@ -76,7 +76,7 @@ Sent on connect and in reply to `ping`:
 `reset` is the reason for the last boot, for example `power-on`, `brownout`, or `software`. It helps diagnose disconnects.
 
 ### `event` (tap)
-When you tap a list row on the X4: `{"t":"event","app":"ai","item":"work"}`.
+When you tap a list row on the X4 (the iPhone app only logs it since 0.3.8): `{"t":"event","app":"ai","item":"work"}`.
 
 ## Device behavior
 

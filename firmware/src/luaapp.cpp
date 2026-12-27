@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <SDCardManager.h>
 
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -368,6 +369,107 @@ struct LuaApi {
     return 0;
   }
 
+  // Files: an app's own files live in /apps-data/<id>/ (permission "storage");
+  // books live in /books and show in the Books app (permission "books").
+  static constexpr size_t kMaxFileText = 64 * 1024;
+  static constexpr size_t kMaxBookBytes = 4 * 1024 * 1024;
+
+  static bool safeName(const char* name) {
+    const size_t n = strlen(name);
+    if (n == 0 || n > 40 || name[0] == '.' || strstr(name, "..")) return false;
+    for (const char* p = name; *p; ++p) {
+      const unsigned char c = static_cast<unsigned char>(*p);
+      if (!(isalnum(c) || c == '.' || c == '-' || c == '_')) return false;
+    }
+    return true;
+  }
+  static bool bookName(const char* name) {
+    const size_t n = strlen(name);
+    return safeName(name) && ((n > 4 && !strcmp(name + n - 4, ".txt")) || (n > 3 && !strcmp(name + n - 3, ".md")));
+  }
+  // Size of a file on the SD card; false if it does not exist.
+  static bool sizeOf(const char* path, size_t& size) {
+    FsFile f = SdMan.open(path, O_RDONLY);
+    if (!f) return false;
+    size = f.fileSize();
+    f.close();
+    return true;
+  }
+
+  // Writes (or appends) the text in argument 2 to `path`. Nothing is left open on error.
+  static int writeText(lua_State* L, const char* path, bool append) {
+    size_t n = 0;
+    const char* text = luaL_checklstring(L, 2, &n);
+    if (n > kMaxFileText) return luaL_error(L, "text is larger than 64 KB");
+    bool ok = false;
+    FsFile f = SdMan.open(path, O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC));
+    if (f) {
+      ok = n == 0 || f.write(text, n) == n;
+      f.close();
+    }
+    if (!ok) return luaL_error(L, "could not write the file (SD card full or missing?)");
+    lua_pushboolean(L, 1);
+    return 1;
+  }
+
+  static int readText(lua_State* L, const char* path) {
+    size_t size = 0;
+    if (!sizeOf(path, size)) {
+      lua_pushnil(L);
+      return 1;
+    }
+    if (size > kMaxFileText) return luaL_error(L, "file is larger than 64 KB");
+    luaL_Buffer b;
+    char* out = luaL_buffinitsize(L, &b, size);
+    bool ok = size == 0;
+    FsFile f = SdMan.open(path, O_RDONLY);
+    if (f) {
+      ok = ok || f.read(out, size) == static_cast<int>(size);
+      f.close();
+    }
+    if (!ok) return luaL_error(L, "could not read the file");
+    luaL_pushresultsize(&b, size);
+    return 1;
+  }
+
+  static int filesWrite(lua_State* L) { return filesWriteOrAppend(L, false); }
+  static int filesAppend(lua_State* L) { return filesWriteOrAppend(L, true); }
+  static int filesWriteOrAppend(lua_State* L, bool append) {
+    require(L, PermStorage, "storage");
+    const char* name = luaL_checkstring(L, 1);
+    if (!safeName(name)) return luaL_error(L, "file names use letters, digits, . - _ only (40 characters)");
+    char dir[48], path[96];
+    snprintf(dir, sizeof dir, "/apps-data/%s", app(L).info_.id);
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    SdMan.ensureDirectoryExists(dir);
+    return writeText(L, path, append);
+  }
+  static int filesRead(lua_State* L) {
+    require(L, PermStorage, "storage");
+    const char* name = luaL_checkstring(L, 1);
+    if (!safeName(name)) return luaL_error(L, "bad file name");
+    char path[96];
+    snprintf(path, sizeof path, "/apps-data/%s/%s", app(L).info_.id, name);
+    return readText(L, path);
+  }
+
+  static int booksWriteOrAppend(lua_State* L, bool append) {
+    require(L, PermBooks, "books");
+    const char* name = luaL_checkstring(L, 1);
+    if (!bookName(name)) return luaL_error(L, "book names end in .txt or .md and use letters, digits, . - _");
+    char path[96];
+    snprintf(path, sizeof path, "/books/%s", name);
+    SdMan.ensureDirectoryExists("/books");
+    if (append) {
+      size_t current = 0, added = 0;
+      luaL_checklstring(L, 2, &added);
+      if (sizeOf(path, current) && current + added > kMaxBookBytes) return luaL_error(L, "book is larger than 4 MB");
+    }
+    return writeText(L, path, append);
+  }
+  static int booksWrite(lua_State* L) { return booksWriteOrAppend(L, false); }
+  static int booksAppend(lua_State* L) { return booksWriteOrAppend(L, true); }
+
   static void table(lua_State* L, const char* name, const luaL_Reg* fns) {
     lua_newtable(L);
     luaL_setfuncs(L, fns, 0);
@@ -406,6 +508,11 @@ struct LuaApi {
     table(L, "phone", phoneFns);
     static const luaL_Reg httpFns[] = {{"get", httpGet}, {nullptr, nullptr}};
     table(L, "http", httpFns);
+    static const luaL_Reg fileFns[] = {{"write", filesWrite}, {"append", filesAppend}, {"read", filesRead},
+                                       {nullptr, nullptr}};
+    table(L, "files", fileFns);
+    static const luaL_Reg bookFns[] = {{"write", booksWrite}, {"append", booksAppend}, {nullptr, nullptr}};
+    table(L, "books", bookFns);
   }
 };
 

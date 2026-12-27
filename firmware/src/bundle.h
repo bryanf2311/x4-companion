@@ -9,7 +9,7 @@ constexpr int kMaxInstalled = 12;
 constexpr size_t kMaxBundle = 128 * 1024;
 constexpr char kIncomingBundle[] = "/apps/.incoming.xte";
 
-enum Permission : uint8_t { PermNet = 1, PermPhone = 2, PermStorage = 4 };
+enum Permission : uint8_t { PermNet = 1, PermPhone = 2, PermStorage = 4, PermBooks = 8 };
 
 struct AppInfo {
   char id[24];

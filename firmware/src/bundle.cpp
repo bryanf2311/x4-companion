@@ -57,6 +57,7 @@ bool parseManifest(const uint8_t* data, size_t n, AppInfo& out) {
     if (!strcmp(p, "net")) out.permissions |= PermNet;
     if (!strcmp(p, "phone")) out.permissions |= PermPhone;
     if (!strcmp(p, "storage")) out.permissions |= PermStorage;
+    if (!strcmp(p, "books")) out.permissions |= PermBooks;
   }
   return true;
 }

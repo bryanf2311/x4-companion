@@ -53,6 +53,9 @@ The screen is 480 x 800, white when `draw()` starts. Drawing functions work only
 | `store.get(key)`, `store.set(key, value)` | permission `storage`; strings, numbers, booleans; `nil` deletes |
 | `phone.send(table)`, `phone.connected()` | permission `phone` |
 | `http.get(url)` | permission `net`; returns `status, body` (body at most 16 KB), or `nil, error`. Blocks; turns Wi-Fi on. |
+| `files.write(name, text)`, `files.append(name, text)` | permission `storage`; writes to this app's own folder `/apps-data/<id>/`. Names: letters, digits, `. - _`, 40 characters at most. Text at most 64 KB per call. Returns `true`. |
+| `files.read(name)` | permission `storage`; returns the file's text, or `nil` if it does not exist. At most 64 KB. |
+| `books.write(name, text)`, `books.append(name, text)` | permission `books`; writes `/books/<name>`, which shows in the Books app. Name must end in `.txt` or `.md`. A book is at most 4 MB. |
 
 Libraries: basic functions, `string`, `table`, `math`, `utf8`. No `io`, `os`, `require`, `load`, `dofile`. An app is stopped if it uses more than 256 KB of memory or runs too long in one callback.
 
@@ -65,8 +68,19 @@ x4.onMessage(function (data) {});   // from phone.send()
 x4.send({any: "json"});             // to on_message()
 x4.fetch(url, {method, headers, body}, function (status, text, error) {});  // permission "net"
 x4.storage.get(key); x4.storage.set(key, value);                              // permission "storage"
+x4.secret(key);                      // a value entered on the app's page on the iPhone; null if not set
 x4.log("text");
 ```
+
+### Settings (`secrets`)
+
+An app that needs an API key, a server address or similar lists it in its manifest:
+
+```json
+"secrets": [{"key": "token", "label": "Readwise access token", "help": "readwise.io/access_token"}]
+```
+
+The app's page in the iPhone app shows one field per entry, and says "Needs setup" until all are filled. `help` is optional; a web address becomes a link. Add `"visible":true` for a value that needs no hiding, such as a server address. Values are kept in the iPhone's Keychain (not in the bundle, not on the X4). `x4.secret(key)` returns the value only for keys the manifest declares. Uninstalling the app removes its keys.
 
 There are no timers: iOS suspends the app in the background and wakes it for Bluetooth messages. The X4 asks, the phone answers.
 
