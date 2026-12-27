@@ -10,8 +10,9 @@
 namespace companion {
 namespace {
 
-// Nordic UART Service UUIDs (same as most generic BLE serial apps).
-constexpr char kServiceUuid[] = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+// Our own service UUID: the generic Nordic UART one is shared by other gadgets, and
+// the phone would connect to those instead. Must match BLEClient.swift.
+constexpr char kServiceUuid[] = "f7291a74-f7fd-43ab-b8bb-954749fd88ab";
 constexpr char kRxUuid[] = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";  // phone -> device
 constexpr char kTxUuid[] = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";  // device -> phone
 
@@ -149,7 +150,7 @@ bool bleConnected() { return connected; }
 
 const char* bleStateText() {
   static char text[32];
-  if (!connected) return "advertising";
+  if (!connected) return NimBLEDevice::getAdvertising()->isAdvertising() ? "advertising" : "not advertising";
   snprintf(text, sizeof text, "connected, %lu messages", static_cast<unsigned long>(lines));
   return text;
 }

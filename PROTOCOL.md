@@ -9,7 +9,7 @@ Nordic UART-style BLE service, advertised as `X4 Companion`.
 
 | Item | UUID |
 |---|---|
-| Service | `6E400001-B5A3-F393-E0A9-E50E24DCCA9E` |
+| Service | `F7291A74-F7FD-43AB-B8BB-954749FD88AB` |
 | RX (phone writes) | `6E400002-B5A3-F393-E0A9-E50E24DCCA9E` |
 | TX (device notifies) | `6E400003-B5A3-F393-E0A9-E50E24DCCA9E` |
 

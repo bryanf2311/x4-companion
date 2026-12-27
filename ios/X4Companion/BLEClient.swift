@@ -51,13 +51,14 @@ enum BLEError: LocalizedError {
     }
 }
 
-/// BLE central for the X4 Companion firmware (Nordic UART-style service).
+/// BLE central for the X4 Companion firmware (UART-style service).
 /// The phone writes newline-terminated JSON lines to RX and reads replies and
 /// events from TX. One request is in flight at a time, so replies always match.
 ///
 /// The central uses the main queue, so all state here is touched on the main thread.
 final class BLEClient: NSObject, ObservableObject {
-    static let serviceUUID = CBUUID(string: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
+    /// Unique to the X4. Must match ble_link.cpp.
+    static let serviceUUID = CBUUID(string: "F7291A74-F7FD-43AB-B8BB-954749FD88AB")
     static let rxUUID = CBUUID(string: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
     static let txUUID = CBUUID(string: "6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
     static let deviceName = "X4 Companion"
@@ -261,7 +262,7 @@ final class BLEClient: NSObject, ObservableObject {
         isReady = true
         isPaired = true
         problem = nil
-        status = "Connected to \(Self.deviceName)"
+        status = "Waiting for the X4 to answer…"
         UserDefaults.standard.set(true, forKey: Self.knownKey)
         ping(attempt: 1, generation: linkGeneration)
         eventSink.yield(.ready)
@@ -340,6 +341,7 @@ final class BLEClient: NSObject, ObservableObject {
                                     apps: object["apps"] as? Int ?? 0)
             hello = value
             problem = nil
+            status = "Connected to \(Self.deviceName)"
             eventSink.yield(.hello(value))
         case "event":
             if let app = object["app"] as? String, let item = object["item"] as? String {
@@ -398,8 +400,8 @@ extension BLEClient: CBCentralManagerDelegate {
                         didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any],
                         rssi RSSI: NSNumber) {
-        // The scan already matches only our service, so the name is not checked:
-        // in the background iOS may not deliver it.
+        // Only the X4 has this service UUID, so the name is not needed
+        // (in the background iOS may not deliver it).
         guard self.peripheral == nil else { return }
         open(peripheral)
     }

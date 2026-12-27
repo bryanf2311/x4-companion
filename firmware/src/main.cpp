@@ -78,7 +78,7 @@ using freeink::ui::TextStyle;
 namespace {
 
 #ifndef COMPANION_VERSION
-#define COMPANION_VERSION "0.3.6"
+#define COMPANION_VERSION "0.3.7"
 #endif
 
 enum : ActionId { ActionSelect = 1 };
