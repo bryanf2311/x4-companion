@@ -10,3 +10,4 @@ xcuserdata/
 *.xcodeproj/
 X4Companion.xcodeproj/
 .DS_Store
+web/*.bin
