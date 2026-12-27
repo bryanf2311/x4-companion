@@ -9,8 +9,10 @@
 //   Tap left half       : previous page (reader)
 //   Home pad            : back (one level)
 //   Swipe right         : back (one level)
+//   Tap "<" in header   : back (one level)
 //   Power click         : sleep (wake with the power button)
-//   Power hold 1.5 s+   : release to power off (stays on only while USB is plugged in)
+//   Power hold          : menu with Restart / Power off / Cancel
+//                         (click picks the highlighted item; Left/Right/tap to choose)
 
 #include <Arduino.h>
 #include <BatteryMonitor.h>
@@ -45,12 +47,12 @@ using freeink::ui::TextStyle;
 namespace {
 
 #ifndef COMPANION_VERSION
-#define COMPANION_VERSION "0.2.0"
+#define COMPANION_VERSION "0.2.4"
 #endif
 
 enum : ActionId { ActionSelect = 1 };
 
-enum class View : uint8_t { Launcher, Books, Book, AppList, AppText, AppStatus, SysStatus };
+enum class View : uint8_t { Launcher, Books, Book, AppList, AppText, AppStatus, SysStatus, PowerMenu };
 
 constexpr int kMaxBooks = 24;
 constexpr int kBookLen = 48;
@@ -97,6 +99,15 @@ int batteryPct = -1;
 uint32_t lastBatteryMs = 0;
 char bootReason[24] = "unknown";
 char lastDisconnect[40] = "none yet";
+
+// Power menu (hold the power button) and back navigation.
+constexpr unsigned long kMenuHoldMs = 700;
+constexpr int kPowerMenuCount = 3;  // Restart, Power off, Cancel
+constexpr int kBackTapHeight = 64;  // logical px: taps above this with x in the left third go back
+View menuReturnView = View::Launcher;
+int menuReturnSel = 0;
+bool swipeTracking = false;
+float swipeStartX = 0, swipeStartY = 0, swipeLastX = 0, swipeLastY = 0;
 
 // ---------- helpers ----------
 
@@ -325,6 +336,7 @@ int currentListCount() {
   switch (view) {
     case View::Launcher: return launcherCount();
     case View::Books: return bookCount;
+    case View::PowerMenu: return kPowerMenuCount;
     case View::AppList: {
       AppSlot* a = gApps.find(appId);
       return a ? a->itemCount : 0;
@@ -355,6 +367,11 @@ void openEntry(const Entry& e) {
 }
 
 void goBack() {
+  if (view == View::PowerMenu) {
+    view = menuReturnView;
+    sel = menuReturnSel;
+    return;
+  }
   switch (view) {
     case View::Book: saveProgress(); view = View::Books; break;
     case View::Books:
@@ -388,6 +405,13 @@ void drawMessage(App::ScreenType& screen, const char* text) {
   freeink::ui::drawText(screen.target(), screen.body(), text, style);
 }
 
+// Titles on sub-screens start with "< " so the tap-to-go-back area is visible.
+void headerTitle(App::ScreenType& screen, const char* title, const char* sub) {
+  char buf[64];
+  snprintf(buf, sizeof buf, "< %s", title);
+  screen.header(buf, sub);
+}
+
 void renderLauncher(App::ScreenType& screen) {
   char sub[48];
   snprintf(sub, sizeof sub, "%s  |  %d%%", bleConnected() ? "phone linked" : "no phone",
@@ -408,7 +432,7 @@ void renderLauncher(App::ScreenType& screen) {
 void renderBooks(App::ScreenType& screen) {
   char sub[40];
   snprintf(sub, sizeof sub, "%d files in /books", bookCount);
-  screen.header("Books", sub);
+  headerTitle(screen, "Books", sub);
   if (bookCount == 0) {
     drawMessage(screen,
                 "No books yet.\nCopy .txt or .md files into /books on the SD card, or send one from the phone app.");
@@ -426,7 +450,7 @@ void renderPager(App::ScreenType& screen) {
   char sub[32];
   int pct = pager.total > 0 ? static_cast<int>(pager.starts[pager.idx] * 100 / pager.total) : 0;
   snprintf(sub, sizeof sub, "%d%%  |  page %d", pct, pager.idx + 1);
-  screen.header(pager.title, sub);
+  headerTitle(screen, pager.title, sub);
   TextStyle style;
   style.maxLines = 40;
   freeink::ui::drawText(screen.target(), screen.body(), pager.text, style);
@@ -435,7 +459,7 @@ void renderPager(App::ScreenType& screen) {
 void renderAppList(App::ScreenType& screen) {
   AppSlot* a = gApps.find(appId);
   if (!a) return drawMessage(screen, "This app was removed.");
-  screen.header(a->title, a->id);
+  headerTitle(screen, a->title, a->id);
   if (a->itemCount == 0) return drawMessage(screen, "Nothing here yet.");
   ListItem items[kMaxItems];
   for (int i = 0; i < a->itemCount; ++i) {
@@ -447,7 +471,7 @@ void renderAppList(App::ScreenType& screen) {
 }
 
 void renderRows(App::ScreenType& screen, const char* title, const char* subtitle, const Row* rows, int count) {
-  screen.header(title, subtitle);
+  headerTitle(screen, title, subtitle);
   if (count == 0) return drawMessage(screen, "Nothing here yet.");
   ListItem items[kMaxRows];
   for (int i = 0; i < count; ++i) {
@@ -484,6 +508,20 @@ void renderSysStatus(App::ScreenType& screen) {
   renderRows(screen, "Status", "device", rows, 7);
 }
 
+void renderPowerMenu(App::ScreenType& screen) {
+  headerTitle(screen, "Power", "pick an action");
+  static const char* const kLabels[kPowerMenuCount] = {"Restart", "Power off", "Cancel"};
+  static const char* const kSubs[kPowerMenuCount] = {
+      "reboot the X4", "on battery turns off; on USB it sleeps", "close this menu"};
+  ListItem items[kPowerMenuCount];
+  for (int i = 0; i < kPowerMenuCount; ++i) {
+    items[i].label = kLabels[i];
+    items[i].subtitle = kSubs[i];
+    items[i].actionValue = static_cast<int16_t>(i);
+  }
+  screen.list(items, kPowerMenuCount, sel, ActionSelect, 0);
+}
+
 void screenFn(App::ScreenType& screen, void*) {
   switch (view) {
     case View::Launcher: renderLauncher(screen); break;
@@ -493,16 +531,20 @@ void screenFn(App::ScreenType& screen, void*) {
     case View::AppList: renderAppList(screen); break;
     case View::AppStatus: renderAppStatus(screen); break;
     case View::SysStatus: renderSysStatus(screen); break;
+    case View::PowerMenu: renderPowerMenu(screen); break;
   }
 }
 
 // ---------- input ----------
+
+void activatePowerMenuItem(int i);
 
 void onSelect(const freeink::ui::ActionEvent& ev, void*) {
   int i = ev.value;
   if (i < 0) return;
   sel = i;
   switch (view) {
+    case View::PowerMenu: activatePowerMenuItem(i); break;
     case View::Launcher: {
       Entry entries[kMaxEntries];
       int n = buildLauncher(entries, kMaxEntries);
@@ -559,11 +601,24 @@ void handleButtons() {
 
 // A horizontal swipe to the right goes back one level. Positions are normalized
 // in the panel's native frame, so map both ends to logical coordinates first.
+// Tracks the finger from press to release. The SDK's own swipe event does not
+// fire on this unit, so this uses the same touch reads the taps use.
 void handleSwipe() {
-  float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-  if (!buttons.wasSwipe(x0, y0, x1, y1)) return;
-  const freeink::ui::Point a = freeink::ui::touchToLogical(app->device(), x0, y0);
-  const freeink::ui::Point b = freeink::ui::touchToLogical(app->device(), x1, y1);
+  float nx = 0, ny = 0;
+  if (buttons.wasTouchPressedAt(nx, ny)) {
+    swipeTracking = true;
+    swipeStartX = swipeLastX = nx;
+    swipeStartY = swipeLastY = ny;
+  }
+  if (!swipeTracking) return;
+  if (buttons.isTouchHeldAt(nx, ny)) {
+    swipeLastX = nx;
+    swipeLastY = ny;
+  }
+  if (!buttons.wasTouchReleased()) return;
+  swipeTracking = false;
+  const freeink::ui::Point a = freeink::ui::touchToLogical(app->device(), swipeStartX, swipeStartY);
+  const freeink::ui::Point b = freeink::ui::touchToLogical(app->device(), swipeLastX, swipeLastY);
   const int dx = static_cast<int>(b.x) - static_cast<int>(a.x);
   const int dy = static_cast<int>(b.y) - static_cast<int>(a.y);
   if (dx > static_cast<int>(app->device().width) / 4 && abs(dx) > 2 * abs(dy)) {
@@ -574,10 +629,9 @@ void handleSwipe() {
 
 // ---------- power ----------
 
-// Hold longer than this, then release, to power off. A shorter press sleeps.
-constexpr unsigned long kPowerOffHoldMs = 1500;
 bool powerWasDown = false;
 unsigned long powerDownAt = 0;
+bool powerMenuOpened = false;  // this press already opened the menu
 
 // Keep the power latch (BoardConfig power.latch0, GPIO1 on the X4 Pro) asserted
 // through deep sleep. Without an armed hold the pad floats after sleep isolates it.
@@ -609,18 +663,53 @@ void holdLatchForSleep() {
   enterSleep(/*keepLatch=*/false);
 }
 
+void openPowerMenu() {
+  if (view == View::PowerMenu) return;
+  menuReturnView = view;
+  menuReturnSel = sel;
+  view = View::PowerMenu;
+  sel = 0;
+  needsRender = true;
+}
+
+// Restart, Power off, or Cancel (Cancel returns to the previous screen).
+void activatePowerMenuItem(int i) {
+  switch (i) {
+    case 0: esp_restart(); break;  // setup() re-asserts the power latch
+    case 1: powerOff(); break;     // does not return
+    default:
+      goBack();
+      needsRender = true;
+      break;
+  }
+}
+
+// Hold the power button past kMenuHoldMs to open the menu. A click while the menu
+// is open picks the highlighted item. A click elsewhere sleeps the device.
 void handlePower() {
   const bool down = buttons.isPowerButtonPhysicallyPressed();
-  if (down && !powerWasDown) {
-    powerWasDown = true;
-    powerDownAt = millis();
+  if (down) {
+    if (!powerWasDown) {
+      powerWasDown = true;
+      powerDownAt = millis();
+      powerMenuOpened = false;
+    } else if (!powerMenuOpened && millis() - powerDownAt >= kMenuHoldMs) {
+      powerMenuOpened = true;
+      openPowerMenu();
+    }
     return;
   }
-  if (!down && powerWasDown) {
-    powerWasDown = false;
-    if (millis() - powerDownAt >= kPowerOffHoldMs) powerOff();
-    enterSleep(/*keepLatch=*/true);
+  if (!powerWasDown) return;
+  powerWasDown = false;
+  if (powerMenuOpened) {  // the hold that opened the menu; releasing it does nothing
+    powerMenuOpened = false;
+    return;
   }
+  if (view == View::PowerMenu) {
+    activatePowerMenuItem(sel);
+    return;
+  }
+  enterSleep(/*keepLatch=*/true);
 }
 
 // ---------- BLE commands ----------
@@ -704,7 +793,9 @@ void loop() {
   float nx = 0, ny = 0;
   if (buttons.wasTouchTap(nx, ny)) {
     freeink::ui::Point p = freeink::ui::touchToLogical(app->device(), nx, ny);
-    if (view == View::Book || view == View::AppText) {
+    if (view != View::Launcher && p.y < kBackTapHeight && p.x < static_cast<int>(app->device().width) / 3) {
+      goBack();  // tap the header's left side to go back
+    } else if (view == View::Book || view == View::AppText) {
       if (p.x < app->device().width / 2) pagerPrev();
       else pagerNext();
     } else {

@@ -1,6 +1,6 @@
 {
   "name": "X4 Companion",
-  "version": "0.1.0",
+  "version": "0.2.4",
   "new_install_prompt_erase": true,
   "builds": [
     {
