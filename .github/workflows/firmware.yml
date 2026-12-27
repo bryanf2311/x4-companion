@@ -1,0 +1,43 @@
+name: firmware
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PlatformIO and esptool
+        run: pip install platformio esptool
+
+      - name: Build X4 Pro firmware
+        working-directory: firmware
+        run: pio run -e x4pro
+
+      - name: Merge into one flashable image
+        working-directory: firmware
+        run: |
+          B=.pio/build/x4pro
+          esptool.py --chip esp32s3 merge_bin -o "$GITHUB_WORKSPACE/web/x4pro-companion-merged.bin" \
+            --flash_mode dio --flash_size 16MB \
+            0x0 $B/bootloader.bin 0x8000 $B/partitions.bin 0x10000 $B/firmware.bin
+
+      - name: Package flasher page
+        run: |
+          cp web/index.html web/manifest.json web/x4pro-companion-merged.bin "$RUNNER_TEMP/"
+          cd "$RUNNER_TEMP"
+          mkdir -p flasher && cp index.html manifest.json x4pro-companion-merged.bin flasher/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x4pro-companion-flasher
+          path: ${{ runner.temp }}/flasher/
+          if-no-files-found: error

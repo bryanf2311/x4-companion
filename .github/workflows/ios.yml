@@ -1,0 +1,50 @@
+name: ios-ipa
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  ipa:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build archive (unsigned)
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project X4Companion.xcodeproj \
+            -scheme X4Companion \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/X4Companion.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            archive
+
+      - name: Package unsigned IPA
+        run: |
+          APP="$RUNNER_TEMP/X4Companion.xcarchive/Products/Applications/X4Companion.app"
+          test -d "$APP"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+          cd "$RUNNER_TEMP/ipa"
+          zip -qr X4Companion-unsigned.ipa Payload
+          mv X4Companion-unsigned.ipa "$GITHUB_WORKSPACE/X4Companion-unsigned.ipa"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: X4Companion-unsigned-ipa
+          path: X4Companion-unsigned.ipa
+          if-no-files-found: error

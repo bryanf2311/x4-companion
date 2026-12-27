@@ -1,0 +1,26 @@
+# XcodeGen spec. Run `xcodegen generate` on a Mac to create X4Companion.xcodeproj.
+name: X4Companion
+options:
+  bundleIdPrefix: com.example          # change to your own reverse-DNS prefix
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    GENERATE_INFOPLIST_FILE: YES
+targets:
+  X4Companion:
+    type: application
+    platform: iOS
+    sources:
+      - X4Companion
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.x4companion   # must be unique to you
+        PRODUCT_NAME: X4Companion
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        DEVELOPMENT_TEAM: ""                                  # your Apple Team ID
+        INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription: "Connects to your X4 Pro to show messages from this phone."
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait

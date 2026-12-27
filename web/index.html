@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>X4 Companion installer</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 560px; margin: 40px auto; padding: 0 16px; color: #111; }
+    li { margin: 6px 0; }
+    .note { color: #555; font-size: 14px; }
+  </style>
+  <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+</head>
+<body>
+  <h1>X4 Companion</h1>
+  <p>Installs the companion firmware on an Xteink X4 Pro.</p>
+  <ol>
+    <li>Back up your stock firmware first (see the project README).</li>
+    <li>Connect the X4 Pro to this computer with USB-C and wake it.</li>
+    <li>Use Chrome or Edge (Web Serial is required), then click Install.</li>
+  </ol>
+  <esp-web-install-button manifest="manifest.json"></esp-web-install-button>
+  <p class="note">
+    This page must be served over http://localhost or https. Run
+    <code>python3 -m http.server 8000</code> in this folder and open
+    http://localhost:8000. Opening the file directly may block the serial connection.
+  </p>
+</body>
+</html>

@@ -1,0 +1,12 @@
+.pio/
+firmware/.pio/
+build/
+firmware/build/
+ios/build/
+*.log
+*.xcarchive
+DerivedData/
+xcuserdata/
+*.xcodeproj/
+X4Companion.xcodeproj/
+.DS_Store
