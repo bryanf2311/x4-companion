@@ -7,7 +7,10 @@
 //   Left / Right button : move selection, or previous / next page
 //   Tap a row           : open it (lists) / next page (right half of a page)
 //   Tap left half       : previous page (reader)
-//   Home pad            : back
+//   Home pad            : back (one level)
+//   Swipe right         : back (one level)
+//   Power click         : sleep (wake with the power button)
+//   Power hold 1.5 s+   : release to power off (stays on only while USB is plugged in)
 
 #include <Arduino.h>
 #include <BatteryMonitor.h>
@@ -15,8 +18,10 @@
 #include <FreeInkApp.h>
 #include <FreeInkUIDisplayTarget.h>
 #include <InputManager.h>
+#include <PowerManager.h>
 #include <SDCardManager.h>
 #include <XteinkDetect.h>
+#include <driver/gpio.h>
 #include <esp_system.h>
 
 #include <cctype>
@@ -530,7 +535,8 @@ void moveSel(int delta) {
 void handleButtons() {
   const bool up = buttons.wasPressed(InputManager::BTN_UP);
   const bool down = buttons.wasPressed(InputManager::BTN_DOWN);
-  const bool back = buttons.wasPressed(InputManager::BTN_BACK);
+  // X4 Pro has no physical back key: the home pad is a touch key, so it arrives as a home-key tap.
+  const bool back = buttons.wasPressed(InputManager::BTN_BACK) || buttons.wasHomeKeyTapped();
   if (!up && !down && !back) return;
 
   if (view == View::Book || view == View::AppText) {
@@ -547,6 +553,74 @@ void handleButtons() {
   }
   if (up) moveSel(-1);
   if (down) moveSel(1);
+}
+
+// ---------- swipe back ----------
+
+// A horizontal swipe to the right goes back one level. Positions are normalized
+// in the panel's native frame, so map both ends to logical coordinates first.
+void handleSwipe() {
+  float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+  if (!buttons.wasSwipe(x0, y0, x1, y1)) return;
+  const freeink::ui::Point a = freeink::ui::touchToLogical(app->device(), x0, y0);
+  const freeink::ui::Point b = freeink::ui::touchToLogical(app->device(), x1, y1);
+  const int dx = static_cast<int>(b.x) - static_cast<int>(a.x);
+  const int dy = static_cast<int>(b.y) - static_cast<int>(a.y);
+  if (dx > static_cast<int>(app->device().width) / 4 && abs(dx) > 2 * abs(dy)) {
+    goBack();
+    needsRender = true;
+  }
+}
+
+// ---------- power ----------
+
+// Hold longer than this, then release, to power off. A shorter press sleeps.
+constexpr unsigned long kPowerOffHoldMs = 1500;
+bool powerWasDown = false;
+unsigned long powerDownAt = 0;
+
+// Keep the power latch (BoardConfig power.latch0, GPIO1 on the X4 Pro) asserted
+// through deep sleep. Without an armed hold the pad floats after sleep isolates it.
+void holdLatchForSleep() {
+  const int8_t latch = BoardConfig::ACTIVE.power.latch0;
+  if (latch < 0) return;
+  const auto g = static_cast<gpio_num_t>(latch);
+  gpio_hold_dis(g);
+  pinMode(latch, OUTPUT);
+  digitalWrite(latch, HIGH);
+  gpio_hold_en(g);
+}
+
+// Deep sleep until the power button is pressed again. Does not return.
+[[noreturn]] void enterSleep(bool keepLatch) {
+  buttons.prepareForDeepSleep();
+  display.deepSleep();
+  if (keepLatch) holdLatchForSleep();
+  freeink::PowerManager::powerDownRailsForSleep();
+  freeink::PowerManager::deepSleepUntilPowerButton();
+  esp_restart();  // unreachable; deepSleepUntilPowerButton does not return
+}
+
+// Releases the power latch. Battery-powered, the rail drops immediately.
+// On USB power the device stays up, so fall back to sleep.
+[[noreturn]] void powerOff() {
+  BoardConfig::driveReleasingHold(BoardConfig::ACTIVE.power.latch0, LOW);
+  delay(500);
+  enterSleep(/*keepLatch=*/false);
+}
+
+void handlePower() {
+  const bool down = buttons.isPowerButtonPhysicallyPressed();
+  if (down && !powerWasDown) {
+    powerWasDown = true;
+    powerDownAt = millis();
+    return;
+  }
+  if (!down && powerWasDown) {
+    powerWasDown = false;
+    if (millis() - powerDownAt >= kPowerOffHoldMs) powerOff();
+    enterSleep(/*keepLatch=*/true);
+  }
 }
 
 // ---------- BLE commands ----------
@@ -569,6 +643,10 @@ void handleIncoming() {
 // ---------- Arduino entry points ----------
 
 void setup() {
+  // Must be first: without the power latch asserted, releasing the power button cuts power.
+  BoardConfig::holdPowerRails();
+  freeink::PowerManager::waitForPowerButtonRelease();  // a wake press must not count as a new click
+
   Serial.begin(115200);
   copyStr(bootReason, resetText(esp_reset_reason()), sizeof bootReason);
   Serial.printf("X4 Companion %s, boot reset: %s\n", COMPANION_VERSION, bootReason);
@@ -599,6 +677,7 @@ void setup() {
 
 void loop() {
   buttons.update();
+  handlePower();
 
   if (bleTakeConnect()) {
     sendHello();
@@ -619,6 +698,7 @@ void loop() {
   }
 
   handleButtons();
+  handleSwipe();
 
   freeink::ui::InputSnapshot snap;
   float nx = 0, ny = 0;
