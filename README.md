@@ -1,4 +1,4 @@
-# X4 Companion (v0.3.5)
+# X4 Companion (v0.3.6)
 
 An open companion OS for the Xteink X4 Pro (e-ink). The iPhone is the brain:
 it pushes apps, AI channel status and books to the X4 over Bluetooth Low Energy.

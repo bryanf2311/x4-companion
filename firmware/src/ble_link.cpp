@@ -99,8 +99,6 @@ bool bleStart(const char* deviceName) {
 
   NimBLEDevice::init(deviceName);
   NimBLEDevice::setPower(kTxPowerDbm);
-  NimBLEDevice::setMTU(247);
-  NimBLEDevice::deleteAllBonds();  // left over from the versions that paired
 
   NimBLEServer* server = NimBLEDevice::createServer();
   server->setCallbacks(new ServerCallbacks());
