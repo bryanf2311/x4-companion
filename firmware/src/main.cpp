@@ -23,8 +23,11 @@
 #include <PowerManager.h>
 #include <SDCardManager.h>
 #include <XteinkDetect.h>
+#include <FrontlightManager.h>
 #include <driver/gpio.h>
 #include <esp_system.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
 #include <cctype>
 #include <cstdio>
@@ -47,17 +50,17 @@ using freeink::ui::TextStyle;
 namespace {
 
 #ifndef COMPANION_VERSION
-#define COMPANION_VERSION "0.2.4"
+#define COMPANION_VERSION "0.2.5"
 #endif
 
 enum : ActionId { ActionSelect = 1 };
 
-enum class View : uint8_t { Launcher, Books, Book, AppList, AppText, AppStatus, SysStatus, PowerMenu };
+enum class View : uint8_t { Launcher, Books, Book, AppList, AppText, AppStatus, SysStatus, PowerMenu, Light };
 
 constexpr int kMaxBooks = 24;
 constexpr int kBookLen = 48;
 constexpr int kVisibleRows = 6;
-constexpr int kMaxEntries = kMaxApps + 2;  // built-ins + apps
+constexpr int kMaxEntries = kMaxApps + 3;  // built-ins (Books, Status, Light) + apps
 
 struct Entry {
   char id[kIdLen];
@@ -108,6 +111,103 @@ View menuReturnView = View::Launcher;
 int menuReturnSel = 0;
 bool swipeTracking = false;
 float swipeStartX = 0, swipeStartY = 0, swipeLastX = 0, swipeLastY = 0;
+
+// Frontlight (cool GPIO8 / warm GPIO9 via LEDC on the X4 Pro).
+FrontlightManager frontlight;
+uint8_t lightPct = 30;
+uint32_t loopMaxMs = 0;  // slowest UI loop pass since boot, shown on Status
+
+// ---------- hardware buttons ----------
+// A task samples the three button GPIOs every 5 ms, so a press is recorded even when
+// the UI loop is busy. Left = GPIO0 (BTN_UP), Right = GPIO7 (BTN_DOWN), Power = GPIO3.
+// All three read LOW when pressed.
+constexpr int kPinLeft = 0;
+constexpr int kPinRight = 7;
+constexpr int kPinPower = 3;
+constexpr uint32_t kKeyDebounceMs = 20;
+
+volatile bool leftPending = false;
+volatile bool rightPending = false;
+volatile uint32_t leftPresses = 0;
+volatile uint32_t rightPresses = 0;
+volatile uint32_t powerPresses = 0;
+volatile bool powerDown = false;
+volatile bool powerPressEdge = false;
+volatile bool powerReleaseEdge = false;
+volatile uint32_t powerPressAt = 0;
+volatile uint32_t powerReleaseAt = 0;
+
+bool takeLeft() {
+  if (!leftPending) return false;
+  leftPending = false;
+  return true;
+}
+
+bool takeRight() {
+  if (!rightPending) return false;
+  rightPending = false;
+  return true;
+}
+
+// Called from keyTask only.
+void onKeyChange(int key, bool pressed, uint32_t now) {
+  switch (key) {
+    case 0:
+      if (pressed) {
+        leftPending = true;
+        leftPresses = leftPresses + 1;
+      }
+      break;
+    case 1:
+      if (pressed) {
+        rightPending = true;
+        rightPresses = rightPresses + 1;
+      }
+      break;
+    default:
+      powerDown = pressed;
+      if (pressed) {
+        powerPressAt = now;
+        powerPressEdge = true;
+        powerPresses = powerPresses + 1;
+      } else {
+        powerReleaseAt = now;
+        powerReleaseEdge = true;
+      }
+      break;
+  }
+}
+
+void keyTask(void*) {
+  const int pins[3] = {kPinLeft, kPinRight, kPinPower};
+  bool stable[3] = {false, false, false};
+  bool candidate[3] = {false, false, false};
+  uint32_t since[3] = {0, 0, 0};
+  for (int i = 0; i < 3; ++i) pinMode(pins[i], INPUT_PULLUP);
+  for (;;) {
+    const uint32_t now = millis();
+    for (int i = 0; i < 3; ++i) {
+      const bool pressed = digitalRead(pins[i]) == LOW;
+      if (pressed != candidate[i]) {
+        candidate[i] = pressed;
+        since[i] = now;
+      } else if (pressed != stable[i] && now - since[i] >= kKeyDebounceMs) {
+        stable[i] = pressed;
+        onKeyChange(i, pressed, now);
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+void adjustLight(int delta) {
+  int v = static_cast<int>(lightPct) + delta;
+  if (v < 0) v = 0;
+  if (v > 100) v = 100;
+  lightPct = static_cast<uint8_t>(v);
+  frontlight.setBrightness(lightPct);
+  needsRender = true;
+}
 
 // ---------- helpers ----------
 
@@ -309,6 +409,13 @@ int buildLauncher(Entry* out, int cap) {
     out[n].kind = Kind::None;
     n++;
   }
+  if (n < cap) {
+    copyStr(out[n].id, "light", kIdLen);
+    copyStr(out[n].title, "Light", kTitleLen);
+    snprintf(out[n].sub, sizeof out[n].sub, "brightness %d%%", lightPct);
+    out[n].kind = Kind::None;
+    n++;
+  }
   AppSlot* apps[kMaxApps];
   int m = gApps.ordered(apps, kMaxApps);
   for (int i = 0; i < m && n < cap; ++i) {
@@ -363,6 +470,11 @@ void openEntry(const Entry& e) {
     sel = 0;
     return;
   }
+  if (!strcmp(e.id, "light")) {
+    view = View::Light;
+    sel = 0;
+    return;
+  }
   openAppById(e.id);
 }
 
@@ -378,7 +490,8 @@ void goBack() {
     case View::AppList:
     case View::AppText:
     case View::AppStatus:
-    case View::SysStatus: view = View::Launcher; break;
+    case View::SysStatus:
+    case View::Light: view = View::Launcher; break;
     default: break;
   }
   sel = 0;
@@ -489,7 +602,7 @@ void renderAppStatus(App::ScreenType& screen) {
 }
 
 void renderSysStatus(App::ScreenType& screen) {
-  Row rows[7];
+  Row rows[11];
   copyStr(rows[0].key, "Firmware", kKeyLen);
   copyStr(rows[0].value, COMPANION_VERSION, kValLen);
   copyStr(rows[1].key, "Boot reset", kKeyLen);
@@ -505,7 +618,17 @@ void renderSysStatus(App::ScreenType& screen) {
   copyStr(rows[5].value, sdOk ? "ready" : "not found", kValLen);
   copyStr(rows[6].key, "Books", kKeyLen);
   snprintf(rows[6].value, kValLen, "%d", bookCount);
-  renderRows(screen, "Status", "device", rows, 7);
+  copyStr(rows[7].key, "Light", kKeyLen);
+  snprintf(rows[7].value, kValLen, "%d%%", lightPct);
+  copyStr(rows[8].key, "Buttons now", kKeyLen);
+  snprintf(rows[8].value, kValLen, "L%d R%d P%d", digitalRead(kPinLeft), digitalRead(kPinRight),
+           digitalRead(kPinPower));
+  copyStr(rows[9].key, "Presses L/R/P", kKeyLen);
+  snprintf(rows[9].value, kValLen, "%lu/%lu/%lu", static_cast<unsigned long>(leftPresses),
+           static_cast<unsigned long>(rightPresses), static_cast<unsigned long>(powerPresses));
+  copyStr(rows[10].key, "Loop max ms", kKeyLen);
+  snprintf(rows[10].value, kValLen, "%lu", static_cast<unsigned long>(loopMaxMs));
+  renderRows(screen, "Status", "device", rows, 11);
 }
 
 void renderPowerMenu(App::ScreenType& screen) {
@@ -522,6 +645,13 @@ void renderPowerMenu(App::ScreenType& screen) {
   screen.list(items, kPowerMenuCount, sel, ActionSelect, 0);
 }
 
+void renderLight(App::ScreenType& screen) {
+  char sub[32];
+  snprintf(sub, sizeof sub, "brightness %d%%", lightPct);
+  headerTitle(screen, "Light", sub);
+  drawMessage(screen, "Left button: dimmer\nRight button: brighter\nTap < to go back");
+}
+
 void screenFn(App::ScreenType& screen, void*) {
   switch (view) {
     case View::Launcher: renderLauncher(screen); break;
@@ -532,6 +662,7 @@ void screenFn(App::ScreenType& screen, void*) {
     case View::AppStatus: renderAppStatus(screen); break;
     case View::SysStatus: renderSysStatus(screen); break;
     case View::PowerMenu: renderPowerMenu(screen); break;
+    case View::Light: renderLight(screen); break;
   }
 }
 
@@ -575,11 +706,19 @@ void moveSel(int delta) {
 }
 
 void handleButtons() {
-  const bool up = buttons.wasPressed(InputManager::BTN_UP);
-  const bool down = buttons.wasPressed(InputManager::BTN_DOWN);
-  // X4 Pro has no physical back key: the home pad is a touch key, so it arrives as a home-key tap.
-  const bool back = buttons.wasPressed(InputManager::BTN_BACK) || buttons.wasHomeKeyTapped();
+  const bool up = takeLeft();     // physical Left (GPIO0)
+  const bool down = takeRight();  // physical Right (GPIO7)
+  // Home pad: the GT911 home key, reported on press.
+  const bool back = buttons.wasHomeKeyPressed();
   if (!up && !down && !back) return;
+
+  if (view == View::Light) {
+    if (up) adjustLight(-10);
+    if (down) adjustLight(10);
+    if (back) goBack();
+    needsRender = true;
+    return;
+  }
 
   if (view == View::Book || view == View::AppText) {
     if (up) pagerPrev();
@@ -629,8 +768,6 @@ void handleSwipe() {
 
 // ---------- power ----------
 
-bool powerWasDown = false;
-unsigned long powerDownAt = 0;
 bool powerMenuOpened = false;  // this press already opened the menu
 
 // Keep the power latch (BoardConfig power.latch0, GPIO1 on the X4 Pro) asserted
@@ -647,6 +784,7 @@ void holdLatchForSleep() {
 
 // Deep sleep until the power button is pressed again. Does not return.
 [[noreturn]] void enterSleep(bool keepLatch) {
+  frontlight.prepareForDeepSleep();
   buttons.prepareForDeepSleep();
   display.deepSleep();
   if (keepLatch) holdLatchForSleep();
@@ -687,25 +825,24 @@ void activatePowerMenuItem(int i) {
 // Hold the power button past kMenuHoldMs to open the menu. A click while the menu
 // is open picks the highlighted item. A click elsewhere sleeps the device.
 void handlePower() {
-  const bool down = buttons.isPowerButtonPhysicallyPressed();
-  if (down) {
-    if (!powerWasDown) {
-      powerWasDown = true;
-      powerDownAt = millis();
-      powerMenuOpened = false;
-    } else if (!powerMenuOpened && millis() - powerDownAt >= kMenuHoldMs) {
-      powerMenuOpened = true;
-      openPowerMenu();
-    }
-    return;
-  }
-  if (!powerWasDown) return;
-  powerWasDown = false;
-  if (powerMenuOpened) {  // the hold that opened the menu; releasing it does nothing
+  if (powerPressEdge) {
+    powerPressEdge = false;
     powerMenuOpened = false;
+  }
+  // Open the menu while the button is still held past kMenuHoldMs.
+  if (powerDown && !powerMenuOpened && millis() - powerPressAt >= kMenuHoldMs) {
+    powerMenuOpened = true;
+    openPowerMenu();
+  }
+  if (!powerReleaseEdge) return;
+  powerReleaseEdge = false;
+  if (powerMenuOpened) return;  // the hold that opened the menu; releasing it does nothing
+  // A hold that ended before the loop caught it still opens the menu.
+  if (powerReleaseAt - powerPressAt >= kMenuHoldMs) {
+    openPowerMenu();
     return;
   }
-  if (view == View::PowerMenu) {
+  if (view == View::PowerMenu) {  // a click picks the highlighted item
     activatePowerMenuItem(sel);
     return;
   }
@@ -743,6 +880,11 @@ void setup() {
   freeink::applyXteinkDisplayController();  // SSD1677 / UC8179 / UC8279 detected at boot
   display.begin();
   buttons.begin();
+  pinMode(kPinLeft, INPUT_PULLUP);
+  pinMode(kPinRight, INPUT_PULLUP);
+  xTaskCreatePinnedToCore(keyTask, "keys", 4096, nullptr, 2, nullptr, 0);
+  frontlight.begin();
+  frontlight.setBrightness(lightPct);
 
   sdOk = SdMan.begin();
   if (sdOk) {
@@ -765,6 +907,7 @@ void setup() {
 }
 
 void loop() {
+  const uint32_t loopStart = millis();
   buttons.update();
   handlePower();
 
