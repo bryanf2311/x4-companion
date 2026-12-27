@@ -1,5 +1,6 @@
 #include "ble_link.h"
 
+#include <Arduino.h>
 #include <NimBLEDevice.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -14,9 +15,15 @@ constexpr char kServiceUuid[] = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
 constexpr char kRxUuid[] = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";  // phone -> device
 constexpr char kTxUuid[] = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";  // device -> phone
 
+// Lower transmit power keeps current peaks down on battery (brownout risk).
+constexpr int8_t kTxPowerDbm = 0;
+
 QueueHandle_t lineQueue = nullptr;
 NimBLECharacteristic* txChar = nullptr;
 volatile bool connected = false;
+volatile bool connectFlag = false;
+volatile bool disconnectFlag = false;
+volatile int lastReason = 0;
 
 // Only touched from the NimBLE callback task.
 char acc[kMaxLine];
@@ -24,7 +31,7 @@ size_t accLen = 0;
 bool overflow = false;
 
 void enqueue(const Line& line) {
-  if (lineQueue) xQueueSend(lineQueue, &line, 0);  // drop if the UI is behind
+  if (lineQueue) xQueueSend(lineQueue, &line, 0);  // drop if the app is behind
 }
 
 void onBytes(const uint8_t* p, size_t n) {
@@ -35,8 +42,7 @@ void onBytes(const uint8_t* p, size_t n) {
       if (overflow) {
         line.bad = true;
       } else {
-        // Trim a trailing '\r' from CRLF senders.
-        if (accLen > 0 && acc[accLen - 1] == '\r') --accLen;
+        if (accLen > 0 && acc[accLen - 1] == '\r') --accLen;  // CRLF senders
         memcpy(line.text, acc, accLen);
         line.text[accLen] = '\0';
         line.len = static_cast<uint16_t>(accLen);
@@ -60,13 +66,21 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
 };
 
 class ServerCallbacks : public NimBLEServerCallbacks {
-  void onConnect(NimBLEServer* /*server*/, NimBLEConnInfo& /*info*/) override {
+  void onConnect(NimBLEServer* server, NimBLEConnInfo& info) override {
     connected = true;
+    connectFlag = true;
+    Serial.println("BLE connected");
+    // Longer supervision timeout (4 s) and a relaxed 30-50 ms interval so brief
+    // radio stalls don't drop the link. iOS may renegotiate.
+    server->updateConnParams(info.getConnHandle(), 24, 40, 0, 400);
   }
-  void onDisconnect(NimBLEServer* /*server*/, NimBLEConnInfo& /*info*/, int /*reason*/) override {
+  void onDisconnect(NimBLEServer* /*server*/, NimBLEConnInfo& /*info*/, int reason) override {
     connected = false;
+    disconnectFlag = true;
+    lastReason = reason;
     accLen = 0;
     overflow = false;
+    Serial.printf("BLE disconnected, reason 0x%02x\n", reason);
     NimBLEDevice::getAdvertising()->start();  // keep advertising for the next phone
   }
 };
@@ -74,10 +88,12 @@ class ServerCallbacks : public NimBLEServerCallbacks {
 }  // namespace
 
 bool bleStart(const char* deviceName) {
-  lineQueue = xQueueCreate(4, sizeof(Line));
+  lineQueue = xQueueCreate(8, sizeof(Line));
   if (!lineQueue) return false;
 
   NimBLEDevice::init(deviceName);
+  NimBLEDevice::setPower(kTxPowerDbm);
+
   NimBLEServer* server = NimBLEDevice::createServer();
   server->setCallbacks(new ServerCallbacks());
 
@@ -111,5 +127,18 @@ void bleSend(const char* text) {
 }
 
 bool bleConnected() { return connected; }
+
+bool bleTakeConnect() {
+  if (!connectFlag) return false;
+  connectFlag = false;
+  return true;
+}
+
+bool bleTakeDisconnect(int& reason) {
+  if (!disconnectFlag) return false;
+  disconnectFlag = false;
+  reason = lastReason;
+  return true;
+}
 
 }  // namespace companion

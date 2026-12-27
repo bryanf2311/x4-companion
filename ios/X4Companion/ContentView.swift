@@ -1,71 +1,164 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContentView: View {
-    @StateObject private var ble = BLEClient()
+    @StateObject private var state = AppState()
 
-    @State private var app = "status"
-    @State private var title = ""
-    @State private var bodyText = ""
-    @State private var sentNote = ""
+    var body: some View {
+        TabView {
+            DeviceTab(state: state, ble: state.ble)
+                .tabItem { Label("Device", systemImage: "antenna.radiowaves.left.and.right") }
+            AppsTab(state: state, ble: state.ble)
+                .tabItem { Label("Apps", systemImage: "square.grid.2x2") }
+            BooksTab(state: state, ble: state.ble)
+                .tabItem { Label("Books", systemImage: "books.vertical") }
+            SettingsTab()
+                .tabItem { Label("Settings", systemImage: "gearshape") }
+        }
+    }
+}
+
+// MARK: - Device
+
+struct DeviceTab: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var ble: BLEClient
 
     var body: some View {
         NavigationView {
             Form {
-                Section("X4 Pro") {
+                Section("Connection") {
                     LabeledContent("Status", value: ble.status)
                     if ble.isReady {
                         Button("Disconnect", role: .destructive) { ble.disconnect() }
                     } else {
-                        Button("Connect") { ble.connect() }
+                        Button("Connect") { state.connect() }
+                    }
+                    if !ble.deviceInfo.isEmpty {
+                        Text(ble.deviceInfo).font(.footnote)
                     }
                 }
-
-                Section("Message") {
-                    TextField("App id (e.g. status)", text: $app)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("Title", text: $title)
-                    TextEditor(text: $bodyText)
-                        .frame(minHeight: 120)
-                }
-
-                Section {
-                    Button("Send to X4") { send() }
-                        .disabled(!ble.isReady || title.isEmpty)
-                    Button("Send demo") { sendDemo() }
-                        .disabled(!ble.isReady)
-                }
-
-                if !sentNote.isEmpty || !ble.lastAck.isEmpty {
-                    Section("Last result") {
-                        if !sentNote.isEmpty { Text(sentNote) }
-                        if !ble.lastAck.isEmpty {
-                            Text(ble.lastAck).font(.footnote.monospaced())
-                        }
+                Section("Activity") {
+                    if state.log.isEmpty {
+                        Text("Nothing yet.").foregroundStyle(.secondary)
+                    }
+                    ForEach(state.log, id: \.self) { line in
+                        Text(line).font(.caption.monospaced())
                     }
                 }
             }
             .navigationTitle("X4 Companion")
         }
     }
+}
 
-    private func send() {
-        // Device limits: app <= 23 chars, title <= 39, body kept short for the panel.
-        let message = PushMessage(
-            app: String(app.trimmingCharacters(in: .whitespaces).prefix(23)),
-            title: String(title.prefix(39)),
-            body: String(bodyText.prefix(400))
-        )
-        sentNote = ble.send(message) ? "Sent “\(message.title)”" : "Not sent (not connected)"
+// MARK: - Apps
+
+struct AppsTab: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var ble: BLEClient
+    @State private var reply = ""
+    @State private var customJSON = """
+    {"t":"app","id":"hello","title":"Hello","type":"text","body":"Edit this JSON and push it."}
+    """
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section("AI") {
+                    Button("Sync AI channels to device") {
+                        Task { await state.syncChannels() }
+                    }
+                    .disabled(!ble.isReady)
+                    if let id = state.selectedChannel {
+                        Text("Open on device: \(id)").font(.footnote)
+                        TextField("Message", text: $reply)
+                        Button("Send") {
+                            let text = reply
+                            reply = ""
+                            Task { await state.sendToSelectedChannel(text) }
+                        }
+                        .disabled(reply.isEmpty || !ble.isReady)
+                    }
+                }
+                Section("Test") {
+                    Button("Push demo message") {
+                        Task { await state.pushDemo() }
+                    }
+                    .disabled(!ble.isReady)
+                }
+                Section {
+                    TextEditor(text: $customJSON)
+                        .font(.system(.footnote, design: .monospaced))
+                        .frame(minHeight: 140)
+                    Button("Push app to device") {
+                        Task { await state.pushCustom(customJSON) }
+                    }
+                    .disabled(!ble.isReady)
+                } header: {
+                    Text("Custom app (JSON)")
+                } footer: {
+                    Text("Apps: list (rows you can tap), text (paged), or status (key/value rows). Format in PROTOCOL.md.")
+                }
+            }
+            .navigationTitle("Apps")
+        }
     }
+}
 
-    private func sendDemo() {
-        let stamp = Date().formatted(date: .omitted, time: .shortened)
-        let message = PushMessage(
-            app: "demo",
-            title: "Hello from iPhone",
-            body: "Sent at \(stamp). If you can read this, BLE push works."
-        )
-        sentNote = ble.send(message) ? "Sent demo" : "Not sent (not connected)"
+// MARK: - Books
+
+struct BooksTab: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var ble: BLEClient
+    @State private var showImporter = false
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section {
+                    Button("Send a book (.txt or .md)") { showImporter = true }
+                        .disabled(!ble.isReady)
+                    if let progress = state.sendProgress {
+                        ProgressView(value: progress)
+                    }
+                } footer: {
+                    Text("Books are stored on the X4's SD card and read with the phone off. Large files take a while over Bluetooth.")
+                }
+            }
+            .navigationTitle("Books")
+            .fileImporter(isPresented: $showImporter,
+                          allowedContentTypes: [.plainText, .text, .data]) { result in
+                if case .success(let url) = result {
+                    Task { await state.sendBook(url) }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Settings
+
+struct SettingsTab: View {
+    @AppStorage(BackendConfig.urlKey) private var backendURL = ""
+    @AppStorage(BackendConfig.tokenKey) private var token = ""
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section {
+                    TextField("https://your-host/api", text: $backendURL)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField("Bearer token (optional)", text: $token)
+                } header: {
+                    Text("Your AI backend")
+                } footer: {
+                    Text("The app calls GET /channels, GET /channels/{id}/messages and POST /channels/{id}/messages. See BACKEND.md.")
+                }
+            }
+            .navigationTitle("Settings")
+        }
     }
 }

@@ -1,41 +1,83 @@
-# X4 Companion BLE protocol (v0.1)
+# X4 Companion protocol (v0.2)
 
-- Device name (advertised): `X4 Companion`
-- Service UUID: `6E400001-B5A3-F393-E0A9-E50E24DCCA9E` (Nordic UART style)
-- RX (phone writes, write-without-response): `6E400002-B5A3-F393-E0A9-E50E24DCCA9E`
-- TX (device notifies): `6E400003-B5A3-F393-E0A9-E50E24DCCA9E`
+## Transport
 
-## Messages
+Nordic UART-style BLE service, advertised as `X4 Companion`.
 
-One UTF-8 JSON object per line, terminated by `\n` (a trailing `\r` is ignored).
-Lines are at most 1024 bytes.
+| Item | UUID |
+|---|---|
+| Service | `6E400001-B5A3-F393-E0A9-E50E24DCCA9E` |
+| RX (phone writes) | `6E400002-B5A3-F393-E0A9-E50E24DCCA9E` |
+| TX (device notifies) | `6E400003-B5A3-F393-E0A9-E50E24DCCA9E` |
 
+Frames are newline-terminated JSON objects, at most 1024 bytes each. Bytes can be split across BLE writes or notifications. The receiver buffers until `\n`.
+
+## Phone to device
+
+Every request except `ping` and `open` gets exactly one reply, in the order sent:
+
+- Success: `{"ok":true}` (file `data` replies add `"got":N`, and `end` adds `"bytes":N`)
+- Failure: `{"ok":false,"error":"message"}`
+
+### `ping`
+`{"t":"ping"}`. The device answers with a `hello` event (below), not a reply line.
+
+### `app`: push or replace an app
+Apps are stored on the device, newest first, up to 8 apps. Pushing an existing `id` replaces it.
+
+List app (rows the user can tap):
 ```json
-{"app":"status","title":"Build passed","body":"42 tests, 0 failures"}
+{"t":"app","id":"ai","title":"AI","type":"list",
+ "items":[{"id":"work","label":"Work notes","sub":"idle"}]}
 ```
 
-| field | limit | meaning |
-|---|---|---|
-| `app` | 23 chars | Stable id for a stream of messages, e.g. `status`, `articles`. A new message replaces the previous one for the same app. |
-| `title` | 39 chars | Shown in the list. Required. |
-| `body` | 512 chars | Shown when the card is opened. Optional. |
+Text app (paged, scrollable):
+```json
+{"t":"app","id":"chat","title":"Work notes","type":"text","body":"Hello\n\nWorld"}
+```
 
-Up to 6 apps are kept, newest first. The oldest is evicted when a 7th app arrives.
+Status app (key/value rows):
+```json
+{"t":"app","id":"build","title":"Build","type":"status",
+ "rows":[{"k":"State","v":"running"},{"k":"Step","v":"3 of 5"}]}
+```
 
-## Acks
+Limits: 16 list items, 12 rows, 2048 bytes of body text, 24-character `id`, 40-character `title`. Longer values are truncated.
 
-For each line the device notifies on TX:
+A legacy line `{"app":"id","title":"...","body":"..."}` (no `t`) is treated as a text app.
 
-- `{"ok":true}` when stored
-- `{"ok":false,"error":"..."}` for invalid JSON, a missing field, or a line over 1024 bytes
+### `open`
+`{"t":"open","id":"chat"}` switches the X4 to that app. Replies `{"ok":true}`, or an error if the app is unknown.
 
-## Controls on the device
+### `rm`
+`{"t":"rm","id":"chat"}` removes an app.
 
-- List: Left/Right buttons move the selection; tap a row to open it.
-- Detail: Left, Right, Home, or a tap goes back.
+### `file`: send a book
+Books are stored under `/books/` on the SD card. Only `.txt` and `.md` names are accepted, up to 4 MB.
 
-## Not in v0.1
+1. `{"t":"file","op":"begin","name":"book.txt","size":12345}`
+2. Repeat `{"t":"file","op":"data","b64":"<base64 of up to 384 raw bytes>"}`, waiting for each `{"ok":true,"got":N}`
+3. `{"t":"file","op":"end"}`, reply `{"ok":true,"bytes":N}`
 
-Button events back to the phone, binary payloads, encryption/pairing, and
-multiple devices. The link is open: anyone nearby can push messages while the
-device is advertising. Keep this to a personal device for now.
+`{"t":"file","op":"abort"}` cancels an open transfer.
+
+Names may contain only letters, digits, `.`, `-` and `_`.
+
+## Device to phone
+
+### `hello` (event)
+Sent on connect and in reply to `ping`:
+```json
+{"t":"hello","fw":"0.2.0","reset":"power-on","batt":84,"sd":true,"books":3}
+```
+`reset` is the reason for the last boot, for example `power-on`, `brownout`, or `software`. It helps diagnose disconnects.
+
+### `event` (tap)
+When you tap a list row on the X4: `{"t":"event","app":"ai","item":"work"}`.
+
+## Device behavior
+
+- Buttons: Left and Right move the selection or turn pages. Left on a page's left half goes back a page. Home goes back. Tapping a row opens it.
+- Reading progress is saved per book on the SD card.
+- Books and apps stay usable when the phone is not connected.
+- The Status screen shows the boot reset reason, the last BLE disconnect reason, battery, SD, and book count.
