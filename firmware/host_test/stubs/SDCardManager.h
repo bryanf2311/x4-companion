@@ -27,6 +27,10 @@ struct SdStub {
   bool begin() { return true; }
   bool ready() { return true; }
   bool ensureDirectoryExists(const char* p) { std::filesystem::create_directories(gSdRoot + p); return true; }
+  bool exists(const char* p) { return std::filesystem::exists(gSdRoot + p); }
+  bool mkdir(const char* p) { std::error_code e; std::filesystem::create_directories(gSdRoot + p, e); return !e; }
+  bool removeDir(const char* p) { return std::filesystem::remove_all(gSdRoot + p) > 0; }
+  bool rename(const char* a, const char* b) { std::error_code e; std::filesystem::rename(gSdRoot + a, gSdRoot + b, e); return !e; }
   bool remove(const char* p) { return std::filesystem::remove(gSdRoot + p); }
   FsFile open(const char* path, int flags) {
     FsFile r; r.p = gSdRoot + path;

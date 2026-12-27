@@ -1,16 +1,40 @@
 import Foundation
 import CoreBluetooth
 
+/// The `hello` event.
+struct DeviceHello {
+    let fw: String
+    let reset: String
+    let batt: Int
+    let sd: Bool
+    let books: Int
+    let wifi: String
+    let store: String
+    let apps: Int
+
+    var summary: String {
+        "firmware \(fw) · boot reset: \(reset) · battery \(batt)% · SD \(sd ? "ok" : "missing") · \(books) books · \(apps) apps"
+    }
+}
+
 /// Messages the device sends on its own rather than as replies to a request.
 enum DeviceEvent {
-    case hello(String)
+    /// The link is paired, encrypted and subscribed: commands can be sent.
+    case ready
+    case hello(DeviceHello)
     case openItem(app: String, item: String)
+    case appOpen(id: String, version: String, type: String)
+    case appClose(id: String)
+    /// `json` is the message's `data` value, serialized.
+    case appMessage(id: String, json: String)
+    case wifiState(ok: Bool, message: String)
 }
 
 /// The device's reply to one request (one JSON line).
 struct Reply {
     let ok: Bool
     let text: String
+    var object: [String: Any] = [:]
 }
 
 enum BLEError: LocalizedError {
@@ -25,69 +49,143 @@ enum BLEError: LocalizedError {
 
 /// BLE central for the X4 Companion firmware (Nordic UART-style service).
 /// The phone writes newline-terminated JSON lines to RX and reads replies and
-/// events from TX. Replies come back in the order requests were sent.
+/// events from TX. One request is in flight at a time, so replies always match.
+///
+/// The central uses the main queue, so all state here is touched on the main thread.
 final class BLEClient: NSObject, ObservableObject {
     static let serviceUUID = CBUUID(string: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
     static let rxUUID = CBUUID(string: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E")
     static let txUUID = CBUUID(string: "6E400003-B5A3-F393-E0A9-E50E24DCCA9E")
     static let deviceName = "X4 Companion"
+    static let maxLine = 1024
+
+    private static let restoreID = "x4-central"
+    private static let peripheralKey = "x4.peripheralID"
+    private static let autoKey = "x4.autoReconnect"
+    private static let pairingHelp = "Pairing failed. Open iPhone Settings > Bluetooth > X4 Companion > Forget This Device, then tap Connect and enter the 6-digit code shown on the X4. (Reflashing the X4 erases its bonds.)"
+
+    private enum Stage { case idle, connecting, discovering, pairing, ready }
+
+    private struct Pending {
+        let line: Data
+        let completion: (Reply) -> Void
+    }
 
     @Published private(set) var status = "Not connected"
     @Published private(set) var isReady = false
-    @Published private(set) var deviceInfo = ""
+    @Published private(set) var hello: DeviceHello?
+    @Published private(set) var problem: String?
+    @Published private(set) var isPaired = false
+    @Published private(set) var autoReconnect = true
 
-    /// Set by the app; called on the main queue for device-originated events.
-    var onEvent: ((DeviceEvent) -> Void)?
+    /// Device events, in the order they arrived. Has a single consumer.
+    let events: AsyncStream<DeviceEvent>
+    private let eventSink: AsyncStream<DeviceEvent>.Continuation
 
     private var central: CBCentralManager!
     private var peripheral: CBPeripheral?
     private var rxChar: CBCharacteristic?
-    private var wantsConnection = false
-    private var retryCount = 0
+    private var txChar: CBCharacteristic?
+    private var stage = Stage.idle
+    /// Set by the Connect button: also scan, not only reconnect the known device.
+    private var scanRequested = false
+    /// Set when pairing fails, so that we do not loop. Cleared by Connect.
+    private var paused = false
+    private var pingAcked = false
+    private var pairAttempts = 0
+    private var pairDrops = 0
+    private var linkGeneration = 0
+
+    private var queue: [Pending] = []
+    private var inFlight: Pending?
+    private var sequence = 0
     private var outbox = Data()
     private var inbox = Data()
-    private var waiting: [CheckedContinuation<Reply, Never>] = []
+    private var transferBusy = false
 
     override init() {
+        var sink: AsyncStream<DeviceEvent>.Continuation!
+        events = AsyncStream<DeviceEvent> { sink = $0 }
+        eventSink = sink
         super.init()
-        central = CBCentralManager(delegate: self, queue: .main)
+        let defaults = UserDefaults.standard
+        isPaired = defaults.string(forKey: Self.peripheralKey) != nil
+        autoReconnect = (defaults.object(forKey: Self.autoKey) as? Bool) ?? true
+        central = CBCentralManager(delegate: self, queue: .main,
+                                   options: [CBCentralManagerOptionRestoreIdentifierKey: Self.restoreID])
     }
 
-    // MARK: - Public API (main queue)
+    // MARK: - Public API
 
+    @MainActor
     func connect() {
-        wantsConnection = true
-        retryCount = 0
-        if central.state == .poweredOn { startScan() }
+        setAutoReconnect(true)
+        paused = false
+        problem = nil
+        pairDrops = 0
+        scanRequested = true
+        if isReady { return }
+        // Drop a half-set-up link so that it starts over.
+        if let p = peripheral, stage == .discovering || stage == .pairing {
+            central.cancelPeripheralConnection(p)
+            peripheral = nil
+            resetLink(reason: "Connecting…")
+        }
+        if central.state == .poweredOn { begin() }
     }
 
+    /// Stops the link and auto-reconnect.
+    @MainActor
     func disconnect() {
-        wantsConnection = false
-        if let p = peripheral { central.cancelPeripheralConnection(p) }
-        resetLink(reason: "Disconnected")
+        setAutoReconnect(false)
+        scanRequested = false
+        dropLink(reason: "Disconnected")
+    }
+
+    /// Stops the link and forgets the device.
+    @MainActor
+    func forget() {
+        disconnect()
+        UserDefaults.standard.removeObject(forKey: Self.peripheralKey)
+        isPaired = false
+        hello = nil
+        problem = nil
+        status = "Not connected"
     }
 
     /// Sends a command and waits for the device's reply.
+    @MainActor
     func request(_ object: [String: Any]) async -> Reply {
-        guard isReady else { return Reply(ok: false, text: "not connected") }
-        guard let line = encode(object) else { return Reply(ok: false, text: "could not encode request") }
+        guard let line = Self.encode(object) else { return Reply(ok: false, text: "could not encode request") }
+        let activity = BackgroundActivity("x4-request")
+        defer { activity.end() }
         return await withCheckedContinuation { (continuation: CheckedContinuation<Reply, Never>) in
-            waiting.append(continuation)
-            outbox.append(line)
-            pump()
+            enqueue(line) { continuation.resume(returning: $0) }
         }
     }
 
-    /// Sends a line that gets no direct reply (the device answers with a hello event).
-    func fire(_ object: [String: Any]) {
-        guard isReady, let line = encode(object) else { return }
-        outbox.append(line)
-        pump()
+    /// Queues one newline-terminated line that expects a reply. Lines go out in call order.
+    func enqueue(_ line: Data, completion: @escaping (Reply) -> Void) {
+        guard isReady else {
+            completion(Reply(ok: false, text: "not connected"))
+            return
+        }
+        queue.append(Pending(line: line, completion: completion))
+        sendNext()
     }
 
-    /// Sends a book in 384-byte chunks, waiting for the device to ack each one.
-    func sendFile(name: String, data: Data, onProgress: @escaping (Double) -> Void) async throws {
-        let begin = await request(["t": "file", "op": "begin", "name": name, "size": data.count])
+    /// Sends a file in 384-byte chunks, waiting for the device to ack each one.
+    /// `kind` is nil for a book and "app" for a bundle.
+    @MainActor
+    func sendFile(name: String, data: Data, kind: String? = nil,
+                  onProgress: @escaping (Double) -> Void) async throws {
+        guard !transferBusy else { throw BLEError.rejected("another transfer is in progress") }
+        transferBusy = true
+        defer { transferBusy = false }
+
+        var start: [String: Any] = ["t": "file", "op": "begin", "name": name, "size": data.count]
+        if let kind { start["kind"] = kind }
+        let begin = await request(start)
         guard begin.ok else { throw BLEError.rejected(begin.text) }
 
         let chunkSize = 384
@@ -108,41 +206,168 @@ final class BLEClient: NSObject, ObservableObject {
         guard finish.ok else { throw BLEError.rejected(finish.text) }
     }
 
-    // MARK: - Internals
-
-    private func encode(_ object: [String: Any]) -> Data? {
-        guard var data = try? JSONSerialization.data(withJSONObject: object, options: []) else { return nil }
+    static func encode(_ object: [String: Any]) -> Data? {
+        guard JSONSerialization.isValidJSONObject(object),
+              var data = try? JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes])
+        else { return nil }
         data.append(0x0A)
         return data
     }
 
-    private func startScan() {
-        status = "Scanning…"
-        central.scanForPeripherals(withServices: [Self.serviceUUID], options: nil)
+    // MARK: - Connection
+
+    private func setAutoReconnect(_ value: Bool) {
+        autoReconnect = value
+        UserDefaults.standard.set(value, forKey: Self.autoKey)
     }
 
-    private func scheduleReconnect() {
-        guard wantsConnection else { return }
-        retryCount += 1
-        let delay = Double(min(1 << min(retryCount, 5), 30))  // 2, 4, 8, 16, 30 seconds
-        status = "Reconnecting in \(Int(delay))s"
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, self.wantsConnection, !self.isReady, self.peripheral == nil else { return }
-            if self.central.state == .poweredOn { self.startScan() }
+    private var knownID: UUID? {
+        UserDefaults.standard.string(forKey: Self.peripheralKey).flatMap { UUID(uuidString: $0) }
+    }
+
+    private var shouldConnect: Bool {
+        autoReconnect && !paused && (scanRequested || knownID != nil)
+    }
+
+    /// Connects to the known device (a pending connect never times out) and,
+    /// if asked for or nothing is known, scans.
+    private func begin() {
+        guard central.state == .poweredOn, shouldConnect else { return }
+        if peripheral == nil {
+            var found: CBPeripheral?
+            if let id = knownID { found = central.retrievePeripherals(withIdentifiers: [id]).first }
+            if found == nil {
+                found = central.retrieveConnectedPeripherals(withServices: [Self.serviceUUID]).first
+            }
+            peripheral = found
         }
+        if let p = peripheral {
+            p.delegate = self
+            if p.state == .connected {
+                discover(p)
+            } else {
+                stage = .connecting
+                status = "Waiting for the X4…"
+                central.connect(p, options: nil)
+            }
+        }
+        if scanRequested || peripheral == nil {
+            if peripheral == nil { status = "Scanning…" }
+            central.scanForPeripherals(withServices: [Self.serviceUUID], options: nil)
+        }
+    }
+
+    private func discover(_ p: CBPeripheral) {
+        stage = .discovering
+        status = "Discovering services…"
+        p.discoverServices([Self.serviceUUID])
+    }
+
+    private func dropLink(reason: String) {
+        if central.state == .poweredOn {
+            central.stopScan()
+            if let p = peripheral { central.cancelPeripheralConnection(p) }
+        }
+        peripheral = nil
+        resetLink(reason: reason)
+    }
+
+    private func pauseForPairing() {
+        paused = true
+        scanRequested = false
+        problem = Self.pairingHelp
+        dropLink(reason: "Pairing failed")
     }
 
     private func resetLink(reason: String) {
+        linkGeneration += 1
+        stage = .idle
         isReady = false
         rxChar = nil
+        txChar = nil
+        pingAcked = false
         outbox.removeAll()
         inbox.removeAll()
-        let pending = waiting
-        waiting.removeAll()
-        for continuation in pending {
-            continuation.resume(returning: Reply(ok: false, text: "disconnected"))
-        }
         status = reason
+
+        var pending = queue
+        queue.removeAll()
+        if let current = inFlight { pending.insert(current, at: 0) }
+        inFlight = nil
+        for item in pending {
+            item.completion(Reply(ok: false, text: "disconnected"))
+        }
+    }
+
+    // MARK: - Pairing
+
+    private func writePing() {
+        guard let p = peripheral, let rx = rxChar, let line = Self.encode(["t": "ping"]) else { return }
+        p.writeValue(line, for: rx, type: .withResponse)
+    }
+
+    private static func isSecurityError(_ error: Error) -> Bool {
+        let e = error as NSError
+        guard e.domain == CBATTErrorDomain else { return false }
+        return e.code == CBATTError.Code.insufficientAuthentication.rawValue
+            || e.code == CBATTError.Code.insufficientEncryption.rawValue
+    }
+
+    private func retryPairing() {
+        pairAttempts += 1
+        guard pairAttempts <= 15 else {
+            pauseForPairing()
+            return
+        }
+        status = "Pairing: enter the code shown on the X4"
+        let generation = linkGeneration
+        let attempt = pairAttempts
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let self, self.linkGeneration == generation, self.pairAttempts == attempt,
+                  self.stage == .pairing else { return }
+            if !self.pingAcked {
+                self.writePing()
+            } else if let p = self.peripheral, let tx = self.txChar {
+                p.setNotifyValue(true, for: tx)
+            }
+        }
+    }
+
+    private func finishIfReady() {
+        guard stage == .pairing, pingAcked, let p = peripheral, let tx = txChar, tx.isNotifying else { return }
+        stage = .ready
+        pairDrops = 0
+        scanRequested = false
+        problem = nil
+        isReady = true
+        isPaired = true
+        status = "Connected to \(Self.deviceName)"
+        UserDefaults.standard.set(p.identifier.uuidString, forKey: Self.peripheralKey)
+        // The first ping's hello may have gone out before we were subscribed.
+        if let line = Self.encode(["t": "ping"]) {
+            outbox.append(line)
+            pump()
+        }
+        eventSink.yield(.ready)
+    }
+
+    // MARK: - Data
+
+    private func sendNext() {
+        guard isReady, inFlight == nil, !queue.isEmpty else { return }
+        let next = queue.removeFirst()
+        inFlight = next
+        sequence += 1
+        let number = sequence
+        outbox.append(next.line)
+        pump()
+        // A missing reply would shift every later one, so reconnect to resynchronize.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 60_000_000_000)
+            guard let self, self.sequence == number, self.inFlight != nil, let p = self.peripheral else { return }
+            self.central.cancelPeripheralConnection(p)
+        }
     }
 
     /// Writes queued bytes in chunks the link accepts right now.
@@ -164,36 +389,60 @@ final class BLEClient: NSObject, ObservableObject {
             inbox.removeSubrange(inbox.startIndex...newline)
             handleLine(line)
         }
+        if inbox.count > 65536 { inbox.removeAll() }
     }
 
     private func handleLine(_ data: Data) {
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
 
         if let type = object["t"] as? String {
-            switch type {
-            case "hello":
-                let fw = object["fw"] as? String ?? "?"
-                let reset = object["reset"] as? String ?? "?"
-                let batt = object["batt"] as? Int ?? -1
-                let sd = object["sd"] as? Bool ?? false
-                let books = object["books"] as? Int ?? 0
-                let text = "firmware \(fw) · boot reset: \(reset) · battery \(batt)% · SD \(sd ? "ok" : "missing") · \(books) books"
-                deviceInfo = text
-                onEvent?(.hello(text))
-            case "event":
-                if let app = object["app"] as? String, let item = object["item"] as? String {
-                    onEvent?(.openItem(app: app, item: item))
-                }
-            default:
-                break
-            }
+            handleEvent(type, object)
             return
         }
 
-        if let ok = object["ok"] as? Bool, !waiting.isEmpty {
-            let continuation = waiting.removeFirst()
+        if let ok = object["ok"] as? Bool, let current = inFlight {
+            inFlight = nil
             let text = (object["error"] as? String) ?? String(data: data, encoding: .utf8) ?? ""
-            continuation.resume(returning: Reply(ok: ok, text: text))
+            current.completion(Reply(ok: ok, text: text, object: object))
+            sendNext()
+        }
+    }
+
+    private func handleEvent(_ type: String, _ object: [String: Any]) {
+        let id = object["id"] as? String ?? ""
+        switch type {
+        case "hello":
+            let value = DeviceHello(fw: object["fw"] as? String ?? "?",
+                                    reset: object["reset"] as? String ?? "?",
+                                    batt: object["batt"] as? Int ?? -1,
+                                    sd: object["sd"] as? Bool ?? false,
+                                    books: object["books"] as? Int ?? 0,
+                                    wifi: object["wifi"] as? String ?? "",
+                                    store: object["store"] as? String ?? "",
+                                    apps: object["apps"] as? Int ?? 0)
+            hello = value
+            eventSink.yield(.hello(value))
+        case "event":
+            if let app = object["app"] as? String, let item = object["item"] as? String {
+                eventSink.yield(.openItem(app: app, item: item))
+            }
+        case "app_open":
+            eventSink.yield(.appOpen(id: id,
+                                     version: object["v"] as? String ?? "",
+                                     type: object["type"] as? String ?? ""))
+        case "app_close":
+            eventSink.yield(.appClose(id: id))
+        case "app_msg":
+            let value: Any = object["data"] ?? NSNull()
+            if let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed]),
+               let json = String(data: data, encoding: .utf8) {
+                eventSink.yield(.appMessage(id: id, json: json))
+            }
+        case "wifistate":
+            eventSink.yield(.wifiState(ok: object["ok"] as? Bool ?? false,
+                                       message: object["msg"] as? String ?? ""))
+        default:
+            break
         }
     }
 }
@@ -201,20 +450,35 @@ final class BLEClient: NSObject, ObservableObject {
 // MARK: - CBCentralManagerDelegate
 
 extension BLEClient: CBCentralManagerDelegate {
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
+        let match = restored.first { $0.identifier == knownID } ?? restored.first
+        if let match {
+            peripheral = match
+            match.delegate = self
+        }
+    }
+
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         switch central.state {
         case .poweredOn:
-            if wantsConnection && peripheral == nil {
-                startScan()
-            } else if !isReady {
-                status = "Bluetooth on"
+            status = "Bluetooth on"
+            if shouldConnect {
+                begin()
+            } else if let p = peripheral {
+                central.cancelPeripheralConnection(p)
+                peripheral = nil
             }
         case .unauthorized:
-            status = "Bluetooth permission denied (Settings > Privacy)"
+            resetLink(reason: "Bluetooth permission denied (Settings > Privacy)")
         case .poweredOff:
-            status = "Bluetooth is off"
+            peripheral = nil
+            resetLink(reason: "Bluetooth is off")
+        case .resetting:
+            peripheral = nil
+            resetLink(reason: "Bluetooth is resetting")
         default:
-            status = "Bluetooth unavailable"
+            resetLink(reason: "Bluetooth unavailable")
         }
     }
 
@@ -223,35 +487,67 @@ extension BLEClient: CBCentralManagerDelegate {
                         advertisementData: [String: Any],
                         rssi RSSI: NSNumber) {
         let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name
-        guard name == Self.deviceName else { return }
+        guard name == Self.deviceName || peripheral.identifier == knownID else { return }
+        guard stage == .idle || stage == .connecting else { return }
 
         central.stopScan()
+        if let old = self.peripheral, old.identifier != peripheral.identifier {
+            central.cancelPeripheralConnection(old)
+        }
         self.peripheral = peripheral
         peripheral.delegate = self
+        stage = .connecting
         status = "Connecting…"
         central.connect(peripheral, options: nil)
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        retryCount = 0
-        status = "Discovering services…"
-        peripheral.discoverServices([Self.serviceUUID])
+        guard peripheral.identifier == self.peripheral?.identifier else {
+            central.cancelPeripheralConnection(peripheral)
+            return
+        }
+        self.peripheral = peripheral
+        central.stopScan()
+        discover(peripheral)
     }
 
     func centralManager(_ central: CBCentralManager,
                         didFailToConnect peripheral: CBPeripheral,
                         error: Error?) {
-        self.peripheral = nil
-        status = "Connect failed: \(error?.localizedDescription ?? "unknown")"
-        scheduleReconnect()
+        linkLost(peripheral, error: error)
     }
 
     func centralManager(_ central: CBCentralManager,
                         didDisconnectPeripheral peripheral: CBPeripheral,
                         error: Error?) {
-        self.peripheral = nil
+        linkLost(peripheral, error: error)
+    }
+
+    private func linkLost(_ lost: CBPeripheral, error: Error?) {
+        // Links we cancelled ourselves are no longer `peripheral`.
+        guard lost.identifier == peripheral?.identifier else { return }
+        if let code = (error as? CBError)?.code,
+           code == .peerRemovedPairingInformation || code == .encryptionTimedOut {
+            pauseForPairing()
+            return
+        }
+        // The X4 hangs up when pairing fails, which can happen before discovery ends.
+        if (stage == .pairing && error != nil)
+            || (stage == .discovering && (error as? CBError)?.code == .peripheralDisconnected) {
+            pairDrops += 1
+            if pairDrops >= 3 {
+                pauseForPairing()
+                return
+            }
+        }
         resetLink(reason: "Disconnected\(error.map { " (\($0.localizedDescription))" } ?? "")")
-        scheduleReconnect()
+        if shouldConnect && central.state == .poweredOn {
+            // Stays pending until the X4 wakes, also while the app is suspended.
+            stage = .connecting
+            central.connect(lost, options: nil)
+        } else {
+            peripheral = nil
+        }
     }
 }
 
@@ -277,26 +573,61 @@ extension BLEClient: CBPeripheralDelegate {
         }
         for characteristic in service.characteristics ?? [] {
             if characteristic.uuid == Self.rxUUID { rxChar = characteristic }
-            if characteristic.uuid == Self.txUUID { peripheral.setNotifyValue(true, for: characteristic) }
+            if characteristic.uuid == Self.txUUID { txChar = characteristic }
         }
+        guard rxChar != nil, let tx = txChar else {
+            status = "This device does not offer the X4 service"
+            return
+        }
+        // Either of these makes iOS show its pairing dialog if there is no bond yet.
+        stage = .pairing
+        pingAcked = false
+        pairAttempts = 0
+        status = "Securing the link…"
+        peripheral.setNotifyValue(true, for: tx)
+        writePing()
+    }
+
+    func peripheral(_ peripheral: CBPeripheral,
+                    didWriteValueFor characteristic: CBCharacteristic,
+                    error: Error?) {
+        guard characteristic.uuid == Self.rxUUID, stage == .pairing else { return }
+        if let error {
+            if Self.isSecurityError(error) {
+                retryPairing()
+            } else {
+                status = "Pairing failed: \(error.localizedDescription)"
+                problem = Self.pairingHelp
+            }
+            return
+        }
+        pingAcked = true
+        if let tx = txChar, !tx.isNotifying {
+            peripheral.setNotifyValue(true, for: tx)
+        }
+        finishIfReady()
     }
 
     func peripheral(_ peripheral: CBPeripheral,
                     didUpdateNotificationStateFor characteristic: CBCharacteristic,
                     error: Error?) {
-        guard characteristic.uuid == Self.txUUID, error == nil, characteristic.isNotifying else { return }
-        if rxChar != nil {
-            isReady = true
-            status = "Connected to \(Self.deviceName)"
-            // Ask for device info now that replies can reach us.
-            fire(["t": "ping"])
+        guard characteristic.uuid == Self.txUUID, stage == .pairing else { return }
+        if let error {
+            // Before the ping is acked, the ping retry resubscribes.
+            if !Self.isSecurityError(error) {
+                status = "Subscribe failed: \(error.localizedDescription)"
+            } else if pingAcked {
+                retryPairing()
+            }
+            return
         }
+        finishIfReady()
     }
 
     func peripheral(_ peripheral: CBPeripheral,
                     didUpdateValueFor characteristic: CBCharacteristic,
                     error: Error?) {
-        guard characteristic.uuid == Self.txUUID, let data = characteristic.value else { return }
+        guard characteristic.uuid == Self.txUUID, error == nil, let data = characteristic.value else { return }
         handleIncoming(data)
     }
 

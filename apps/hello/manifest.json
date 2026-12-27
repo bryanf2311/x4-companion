@@ -1,0 +1,1 @@
+{"id":"hello","name":"Hello World","version":"1.0.0","type":"phone","api":1,"description":"Tests every part of a bundle.","permissions":["storage","phone","net"]}

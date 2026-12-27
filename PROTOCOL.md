@@ -1,4 +1,7 @@
-# X4 Companion protocol (v0.2)
+# X4 Companion protocol (v0.3)
+
+Since v0.3 the link is paired and encrypted. App, Store, Wi-Fi and update messages are
+listed in [APPS.md](APPS.md).
 
 ## Transport
 
@@ -68,7 +71,7 @@ Names may contain only letters, digits, `.`, `-` and `_`.
 ### `hello` (event)
 Sent on connect and in reply to `ping`:
 ```json
-{"t":"hello","fw":"0.2.0","reset":"power-on","batt":84,"sd":true,"books":3}
+{"t":"hello","fw":"0.3.0","reset":"power-on","batt":84,"sd":true,"books":3}
 ```
 `reset` is the reason for the last boot, for example `power-on`, `brownout`, or `software`. It helps diagnose disconnects.
 

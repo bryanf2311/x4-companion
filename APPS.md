@@ -1,0 +1,112 @@
+# Apps, Store and updates (v0.3)
+
+This is the contract shared by the firmware, the iPhone app and the store server.
+
+## The `.xte` bundle
+
+```
+<zip archive, every entry STORED (uncompressed)>
+<signature: DER ECDSA P-256 / SHA-256 over the zip bytes>
+<signature length: uint16 little-endian>
+"XTE1"
+```
+
+At most 131072 bytes. Entry names are relative, `[A-Za-z0-9._/-]`, no `..`, no leading `/`, at most 40 characters.
+
+| Entry | Required | Content |
+|---|---|---|
+| `manifest.json` | yes | see below |
+| `main.lua` | yes | runs on the X4 (Lua 5.4, source text only) |
+| `phone.js` | if `type` is `phone` | runs inside the iPhone app |
+| `icon.bin` | yes | 48x48 image |
+| `assets/*.bin` | no | more images |
+
+Image format: `uint16 width, uint16 height` (little-endian), then rows of 1-bit pixels, MSB first, each row padded to a whole byte. A set bit is ink.
+
+```json
+{"id":"hello","name":"Hello World","version":"1.0.0","type":"phone","api":1,
+ "description":"Tests every part of a bundle.","permissions":["storage","phone","net"]}
+```
+
+`id`: `[a-z0-9-]`, 1 to 23 characters. `name`: at most 39 bytes. `type`: `device` or `phone`.
+
+The public key that verifies bundles and firmware is in `firmware/src/pubkey.h` (PEM). The private key stays on the store server.
+
+## Lua API (device)
+
+The app may define these callbacks, all optional except `draw`:
+
+`draw()`, `on_open()`, `on_close()`, `on_button(name)` (`"left"`, `"right"`), `on_tap(x, y)`, `on_back()` (return true to keep the app open), `on_message(data)` (from `phone.js`), `on_phone(connected)`, `on_timer()`.
+
+The screen is 480 x 800, white when `draw()` starts. Drawing functions work only inside `draw()`.
+
+| Call | Notes |
+|---|---|
+| `ui.width`, `ui.height` | 480, 800 |
+| `ui.text(x, y, w, h, text, opts)` | `opts`: `font` (`small`, `body`, `title`, `reader`, `huge`), `align` (`left`, `center`, `right`), `color` (`black`, `white`), `lines`. `huge` has only digits and `%`. |
+| `ui.rect(x, y, w, h, opts)` | `opts`: `fill` (bool), `color` (`black`, `white`, `light`, `dark`), `radius`, `width` (outline) |
+| `ui.line(x1, y1, x2, y2, width)` | |
+| `ui.image(x, y, name, color)` | `name` is a bundle entry such as `"icon.bin"` |
+| `ui.header(title)` | back arrow, title and rule; uses the top 84 px |
+| `ui.redraw()` | ask for `draw()` again |
+| `app.exit()`, `app.timer(ms)` | one-shot timer, at least 1000 ms |
+| `store.get(key)`, `store.set(key, value)` | permission `storage`; strings, numbers, booleans; `nil` deletes |
+| `phone.send(table)`, `phone.connected()` | permission `phone` |
+| `http.get(url)` | permission `net`; returns `status, body` (body at most 16 KB), or `nil, error`. Blocks; turns Wi-Fi on. |
+
+Libraries: basic functions, `string`, `table`, `math`, `utf8`. No `io`, `os`, `require`, `load`, `dofile`. An app is stopped if it uses more than 256 KB of memory or runs too long in one callback.
+
+## phone.js API (iPhone, JavaScriptCore)
+
+```js
+x4.onOpen(function () {});          // the app was opened on the X4
+x4.onClose(function () {});
+x4.onMessage(function (data) {});   // from phone.send()
+x4.send({any: "json"});             // to on_message()
+x4.fetch(url, {method, headers, body}, function (status, text, error) {});  // permission "net"
+x4.storage.get(key); x4.storage.set(key, value);                              // permission "storage"
+x4.log("text");
+```
+
+There are no timers: iOS suspends the app in the background and wakes it for Bluetooth messages. The X4 asks, the phone answers.
+
+## Bluetooth additions
+
+The link is now paired (LE Secure Connections with a 6-digit code shown on the X4) and encrypted. The device ignores writes until pairing completes, and sends nothing before then.
+
+The device may split one line over several notifications.
+
+`hello` gains: `"wifi":"<ssid or empty>"`, `"store":"<url or empty>"`, `"apps":<installed count>`.
+
+Phone to device:
+
+| Line | Reply |
+|---|---|
+| `{"t":"wifi","ssid":"..","pass":"..","store":"https://.."}` | `{"ok":true}`, later a `wifistate` event. Omit `pass` to keep the saved one. `store` alone changes only the store URL. |
+| `{"t":"wifi","forget":true}` | `{"ok":true}` |
+| `{"t":"apps"}` | `{"ok":true,"apps":[{"id":"hello","v":"1.0.0","name":"Hello World","type":"phone"}]}` |
+| `{"t":"file","op":"begin","kind":"app","name":"hello.xte","size":N}` | then `data` and `end` as for books. `end` verifies and installs; an error means nothing was installed. |
+| `{"t":"uninstall","id":".."}` | `{"ok":true}` |
+| `{"t":"run","id":".."}` | opens an installed app on the X4 |
+| `{"t":"app_msg","id":"..","data":{..}}` | `{"ok":true}`, or an error if that app is not open. The whole line is at most 1024 bytes. |
+| `{"t":"ota"}` | opens the firmware update screen on the X4 |
+
+Device to phone events (no reply expected):
+
+- `{"t":"app_open","id":"hello","v":"1.0.0","type":"phone"}`: also sent again after a reconnect while the app is open.
+- `{"t":"app_close","id":"hello"}`
+- `{"t":"app_msg","id":"hello","data":{..}}`
+- `{"t":"wifistate","ok":true,"msg":"Connected, 192.168.1.20"}`
+
+## Store server
+
+Static files under one base URL.
+
+```json
+{"apps":[{"id":"hello","name":"Hello World","version":"1.0.0","type":"phone",
+          "description":"..","size":4321,"url":"apps/hello-1.0.0.xte","sha256":"hex"}],
+ "firmware":{"version":"0.3.1","size":123,"url":"firmware/x4-0.3.1.bin","sha256":"hex",
+             "signature":"base64 DER ECDSA over the file","notes":".."}}
+```
+
+`GET <base>/index.json`. `url` values are relative to `<base>/`.

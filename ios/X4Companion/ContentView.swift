@@ -2,17 +2,19 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ContentView: View {
-    @StateObject private var state = AppState()
+    @StateObject private var state = AppState.shared
 
     var body: some View {
         TabView {
             DeviceTab(state: state, ble: state.ble)
                 .tabItem { Label("Device", systemImage: "antenna.radiowaves.left.and.right") }
+            StoreTab(state: state, ble: state.ble)
+                .tabItem { Label("Store", systemImage: "bag") }
             AppsTab(state: state, ble: state.ble)
-                .tabItem { Label("Apps", systemImage: "square.grid.2x2") }
+                .tabItem { Label("Push", systemImage: "square.grid.2x2") }
             BooksTab(state: state, ble: state.ble)
                 .tabItem { Label("Books", systemImage: "books.vertical") }
-            SettingsTab()
+            SettingsTab(state: state, ble: state.ble)
                 .tabItem { Label("Settings", systemImage: "gearshape") }
         }
     }
@@ -29,21 +31,28 @@ struct DeviceTab: View {
             Form {
                 Section("Connection") {
                     LabeledContent("Status", value: ble.status)
-                    if ble.isReady {
-                        Button("Disconnect", role: .destructive) { ble.disconnect() }
-                    } else {
+                    if let problem = ble.problem {
+                        Text(problem).font(.footnote).foregroundStyle(.red)
+                    }
+                    if !ble.isReady {
                         Button("Connect") { state.connect() }
                     }
-                    if !ble.deviceInfo.isEmpty {
-                        Text(ble.deviceInfo).font(.footnote)
+                    if ble.isReady || (ble.isPaired && ble.autoReconnect) {
+                        Button("Disconnect") { ble.disconnect() }
+                    }
+                    if ble.isPaired {
+                        Button("Forget device", role: .destructive) { ble.forget() }
+                    }
+                    if let hello = ble.hello {
+                        Text(hello.summary).font(.footnote)
                     }
                 }
                 Section("Activity") {
                     if state.log.isEmpty {
                         Text("Nothing yet.").foregroundStyle(.secondary)
                     }
-                    ForEach(state.log, id: \.self) { line in
-                        Text(line).font(.caption.monospaced())
+                    ForEach(state.log) { entry in
+                        Text(entry.text).font(.caption.monospaced())
                     }
                 }
             }
@@ -140,12 +149,57 @@ struct BooksTab: View {
 // MARK: - Settings
 
 struct SettingsTab: View {
+    @ObservedObject var state: AppState
+    @ObservedObject var ble: BLEClient
     @AppStorage(BackendConfig.urlKey) private var backendURL = ""
     @AppStorage(BackendConfig.tokenKey) private var token = ""
+    @AppStorage(StoreClient.urlKey) private var storeURL = ""
+    @State private var ssid = ""
+    @State private var password = ""  // deliberately never persisted
+    @State private var openNetwork = false
 
     var body: some View {
         NavigationView {
             Form {
+                Section {
+                    TextField("https://your-store", text: $storeURL)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } header: {
+                    Text("App store URL")
+                }
+                Section {
+                    TextField("Network name (SSID)", text: $ssid)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Toggle("Open network (no password)", isOn: $openNetwork)
+                    if !openNetwork {
+                        SecureField("Password (empty keeps the saved one)", text: $password)
+                    }
+                    Button("Send to X4") {
+                        let pass: String? = openNetwork ? "" : (password.isEmpty ? nil : password)
+                        let name = ssid
+                        let store = storeURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                        password = ""
+                        Task { await state.sendWifi(ssid: name, password: pass, store: store) }
+                    }
+                    .disabled(!ble.isReady || (ssid.isEmpty && storeURL.isEmpty))
+                    Button("Forget Wi-Fi", role: .destructive) {
+                        Task { await state.forgetWifi() }
+                    }
+                    .disabled(!ble.isReady)
+                    if let saved = ble.hello?.wifi, !saved.isEmpty {
+                        LabeledContent("Saved on X4", value: saved)
+                    }
+                    if let wifiState = state.wifiState {
+                        Text(wifiState).font(.footnote)
+                    }
+                } header: {
+                    Text("X4 Wi-Fi")
+                } footer: {
+                    Text("Also sends the store URL above to the X4.")
+                }
                 Section {
                     TextField("https://your-host/api", text: $backendURL)
                         .keyboardType(.URL)

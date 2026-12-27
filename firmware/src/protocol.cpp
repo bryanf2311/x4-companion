@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "bundle.h"
+#include "net.h"
 #include "text.h"
 
 namespace companion {
@@ -23,11 +25,17 @@ bool xferOpen = false;
 uint32_t xferExpected = 0;
 uint32_t xferGot = 0;
 char xferPath[64] = {};
+bool xferApp = false;
 
-void setOk(Result& r) { snprintf(r.reply, sizeof r.reply, "{\"ok\":true}\n"); }
+void setOk(Result& r) { r.reply = "{\"ok\":true}\n"; }
 
 void setErr(Result& r, const char* msg) {
-  snprintf(r.reply, sizeof r.reply, "{\"ok\":false,\"error\":\"%s\"}\n", msg);
+  JsonDocument doc;
+  doc["ok"] = false;
+  doc["error"] = msg;
+  r.reply.clear();
+  serializeJson(doc, r.reply);
+  r.reply += '\n';
 }
 
 bool endsWithCI(const char* s, const char* suffix) {
@@ -136,11 +144,18 @@ void handleFile(JsonDocument& doc, Result& r) {
     if (xferOpen) fileTransferReset();
     const char* name = doc["name"] | "";
     uint32_t size = doc["size"] | 0u;
-    if (!validBookName(name)) return setErr(r, "name must be letters, digits, . - _ and end in .txt or .md");
-    if (size == 0 || size > kMaxBookBytes) return setErr(r, "size out of range");
+    xferApp = !strcmp(doc["kind"] | "book", "app");
     if (!SdMan.ready()) return setErr(r, "no SD card");
-    SdMan.ensureDirectoryExists("/books");
-    snprintf(xferPath, sizeof xferPath, "/books/%s", name);
+    if (xferApp) {
+      if (size == 0 || size > kMaxBundle) return setErr(r, "size out of range");
+      SdMan.ensureDirectoryExists("/apps");
+      snprintf(xferPath, sizeof xferPath, "%s", kIncomingBundle);
+    } else {
+      if (!validBookName(name)) return setErr(r, "name must be letters, digits, . - _ and end in .txt or .md");
+      if (size == 0 || size > kMaxBookBytes) return setErr(r, "size out of range");
+      SdMan.ensureDirectoryExists("/books");
+      snprintf(xferPath, sizeof xferPath, "/books/%s", name);
+    }
     xfer = SdMan.open(xferPath, O_WRONLY | O_CREAT | O_TRUNC);
     if (!xfer) return setErr(r, "could not create file");
     xferOpen = true;
@@ -164,7 +179,7 @@ void handleFile(JsonDocument& doc, Result& r) {
       return setErr(r, "write failed, transfer aborted");
     }
     xferGot += static_cast<uint32_t>(outLen);
-    snprintf(r.reply, sizeof r.reply, "{\"ok\":true,\"got\":%lu}\n", static_cast<unsigned long>(xferGot));
+    r.reply = "{\"ok\":true,\"got\":" + std::to_string(xferGot) + "}\n";
     return;
   }
 
@@ -176,8 +191,16 @@ void handleFile(JsonDocument& doc, Result& r) {
       SdMan.remove(xferPath);
       return setErr(r, "size mismatch, file removed");
     }
-    r.filesChanged = true;
-    snprintf(r.reply, sizeof r.reply, "{\"ok\":true,\"bytes\":%lu}\n", static_cast<unsigned long>(xferGot));
+    if (xferApp) {
+      char err[64];
+      const bool ok = installBundle(xferPath, err, sizeof err);
+      SdMan.remove(xferPath);
+      if (!ok) return setErr(r, err);
+      r.appsChanged = true;
+    } else {
+      r.filesChanged = true;
+    }
+    r.reply = "{\"ok\":true,\"bytes\":" + std::to_string(xferGot) + "}\n";
     return;
   }
 
@@ -187,6 +210,48 @@ void handleFile(JsonDocument& doc, Result& r) {
   }
 
   setErr(r, "op must be begin, data, end or abort");
+}
+
+void handleApps(Result& r) {
+  static AppInfo apps[kMaxInstalled];
+  const int n = listInstalled(apps, kMaxInstalled);
+  JsonDocument doc;
+  doc["ok"] = true;
+  JsonArray list = doc["apps"].to<JsonArray>();
+  for (int i = 0; i < n; ++i) {
+    JsonObject a = list.add<JsonObject>();
+    a["id"] = apps[i].id;
+    a["v"] = apps[i].version;
+    a["name"] = apps[i].name;
+    a["type"] = apps[i].phone ? "phone" : "device";
+  }
+  serializeJson(doc, r.reply);
+  r.reply += '\n';
+}
+
+void handleWifi(JsonDocument& doc, Result& r) {
+  NetConfig c = netLoad();
+  if (doc["forget"] | false) {
+    c.ssid.clear();
+    c.pass.clear();
+  } else {
+    if (doc["store"].is<const char*>()) {
+      c.store = doc["store"].as<const char*>();
+      while (!c.store.empty() && c.store.back() == '/') c.store.pop_back();
+      if (c.store.size() > 200) return setErr(r, "store address too long");
+    }
+    const char* ssid = doc["ssid"] | "";
+    if (*ssid) {
+      if (strlen(ssid) > 32) return setErr(r, "network name too long");
+      if (doc["pass"].is<const char*>()) c.pass = doc["pass"].as<const char*>();
+      else if (c.ssid != ssid) c.pass.clear();
+      c.ssid = ssid;
+      r.netTest = true;
+    }
+  }
+  netSave(c);
+  r.netChanged = true;
+  setOk(r);
 }
 
 }  // namespace
@@ -214,6 +279,32 @@ void handleLine(const Line& line, Result& r) {
   if (!strcmp(t, "open")) return handleOpen(doc, r);
   if (!strcmp(t, "rm")) return handleRemove(doc, r);
   if (!strcmp(t, "app") || !*t) return handleApp(doc, r);
+  if (!strcmp(t, "apps")) return handleApps(r);
+  if (!strcmp(t, "wifi")) return handleWifi(doc, r);
+  if (!strcmp(t, "ota")) {
+    r.wantOta = true;
+    return setOk(r);
+  }
+  if (!strcmp(t, "uninstall") || !strcmp(t, "run")) {
+    const char* id = doc["id"] | "";
+    AppInfo info;
+    if (!readInstalled(id, info)) return setErr(r, "not installed");
+    if (*t == 'r') {
+      r.hasRun = true;
+      copyStr(r.runId, id, kIdLen);
+    } else {
+      if (!uninstallApp(id)) return setErr(r, "could not remove");
+      r.appsChanged = true;
+      copyStr(r.appsId, id, kIdLen);
+    }
+    return setOk(r);
+  }
+  if (!strcmp(t, "app_msg")) {
+    r.hasMsg = true;
+    copyStr(r.msgId, doc["id"] | "", kIdLen);
+    serializeJson(doc["data"], r.msg);
+    return;  // the app decides the reply
+  }
   setErr(r, "unknown t");
 }
 

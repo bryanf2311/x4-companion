@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <NimBLEDevice.h>
+#include <esp_random.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 
@@ -24,6 +25,9 @@ volatile bool connected = false;
 volatile bool connectFlag = false;
 volatile bool disconnectFlag = false;
 volatile int lastReason = 0;
+volatile uint16_t connHandle = BLE_HS_CONN_HANDLE_NONE;
+volatile uint16_t mtu = 23;
+volatile uint32_t passkey = 0;
 
 // Only touched from the NimBLE callback task.
 char acc[kMaxLine];
@@ -67,16 +71,36 @@ class RxCallbacks : public NimBLECharacteristicCallbacks {
 
 class ServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* server, NimBLEConnInfo& info) override {
-    connected = true;
-    connectFlag = true;
-    Serial.println("BLE connected");
+    connHandle = info.getConnHandle();
+    mtu = 23;
+    Serial.println("BLE link up, securing");
     // Longer supervision timeout (4 s) and a relaxed 30-50 ms interval so brief
     // radio stalls don't drop the link. iOS may renegotiate.
     server->updateConnParams(info.getConnHandle(), 24, 40, 0, 400);
+    NimBLEDevice::startSecurity(info.getConnHandle());  // pairs, or resumes a bond
+  }
+  void onMTUChange(uint16_t value, NimBLEConnInfo& /*info*/) override { mtu = value; }
+  uint32_t onPassKeyDisplay() override {
+    passkey = 100000 + esp_random() % 900000;
+    return passkey;
+  }
+  void onAuthenticationComplete(NimBLEConnInfo& info) override {
+    passkey = 0;
+    if (info.isEncrypted() && info.isAuthenticated()) {
+      mtu = info.getMTU();
+      connected = true;
+      connectFlag = true;
+      Serial.println("BLE paired");
+    } else {
+      Serial.println("BLE pairing failed");
+      NimBLEDevice::getServer()->disconnect(info.getConnHandle());
+    }
   }
   void onDisconnect(NimBLEServer* /*server*/, NimBLEConnInfo& /*info*/, int reason) override {
+    if (connected) disconnectFlag = true;
     connected = false;
-    disconnectFlag = true;
+    passkey = 0;
+    connHandle = BLE_HS_CONN_HANDLE_NONE;
     lastReason = reason;
     accLen = 0;
     overflow = false;
@@ -93,13 +117,18 @@ bool bleStart(const char* deviceName) {
 
   NimBLEDevice::init(deviceName);
   NimBLEDevice::setPower(kTxPowerDbm);
+  NimBLEDevice::setMTU(247);
+  // Bonding, man-in-the-middle protection, LE Secure Connections. The X4 shows the code.
+  NimBLEDevice::setSecurityAuth(true, true, true);
+  NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
 
   NimBLEServer* server = NimBLEDevice::createServer();
   server->setCallbacks(new ServerCallbacks());
 
   NimBLEService* service = server->createService(kServiceUuid);
   NimBLECharacteristic* rx = service->createCharacteristic(
-      kRxUuid, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+      kRxUuid, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC |
+                   NIMBLE_PROPERTY::WRITE_AUTHEN);
   rx->setCallbacks(new RxCallbacks());
   txChar = service->createCharacteristic(kTxUuid, NIMBLE_PROPERTY::NOTIFY);
   service->start();
@@ -122,11 +151,30 @@ bool bleTakeLine(Line& out) {
 
 void bleSend(const char* text) {
   if (!txChar || !connected) return;
-  txChar->setValue(reinterpret_cast<const uint8_t*>(text), strlen(text));
-  txChar->notify();
+  const auto* p = reinterpret_cast<const uint8_t*>(text);
+  size_t left = strlen(text);
+  const size_t chunk = mtu > 23 ? mtu - 3 : 20;
+  while (left > 0 && connected) {
+    const size_t n = left < chunk ? left : chunk;
+    bool sent = false;
+    for (int tries = 0; tries < 20 && !sent; ++tries) {
+      sent = txChar->notify(p, n, connHandle);
+      if (!sent) delay(10);  // the radio's buffers are full
+    }
+    if (!sent) return;
+    p += n;
+    left -= n;
+  }
 }
 
 bool bleConnected() { return connected; }
+
+uint32_t blePasskey() { return passkey; }
+
+void bleForgetBonds() {
+  NimBLEDevice::deleteAllBonds();
+  if (connHandle != BLE_HS_CONN_HANDLE_NONE) NimBLEDevice::getServer()->disconnect(connHandle);
+}
 
 bool bleTakeConnect() {
   if (!connectFlag) return false;

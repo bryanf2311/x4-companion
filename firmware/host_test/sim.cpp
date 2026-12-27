@@ -1,6 +1,8 @@
 // Runs the real firmware UI (src/main.cpp) against simulated hardware and checks
 // what reaches the panel. Usage: sim <empty work dir>. Screens are saved as .pbm.
+#include <fstream>
 #include "../src/main.cpp"
+#include "../src/crypto.h"
 
 std::atomic<int> gPins[64];
 SerialStub Serial;
@@ -8,6 +10,52 @@ Touch gTouch;
 SdStub SdMan;
 std::string gSdRoot;
 int gLight = -1;
+int gMarkedValid = 0;
+
+// ---- network stub: the "store" is a folder on this computer ----
+std::string gStoreDir;
+uint32_t gPasskey = 0;
+int gForgot = 0;
+companion::NetConfig gNet{"HomeNet", "secret", "https://store.test"};
+namespace companion {
+uint32_t blePasskey() { return gPasskey; }
+void bleForgetBonds() { gForgot++; }
+NetConfig netLoad() { return gNet; }
+void netSave(const NetConfig& c) { gNet = c; }
+bool netConnect(std::string& m) { m = "192.168.1.20"; return true; }
+void netOff() {}
+static bool fetch(const std::string& url, std::string& body) {
+  if (url.rfind("https://store.test/", 0) != 0) return false;
+  std::ifstream f(gStoreDir + url.substr(18), std::ios::binary);
+  if (!f) return false;
+  body.assign(std::istreambuf_iterator<char>(f), {});
+  return true;
+}
+bool netGet(const std::string& url, std::string& body, size_t max, int& status, std::string& err) {
+  if (url == "https://letsencrypt.org/robots.txt") { status = 200; body = "User-agent: *"; return true; }
+  if (!fetch(url, body)) { status = 404; return true; }
+  status = 200;
+  if (body.size() > max) { err = "too large"; return false; }
+  return true;
+}
+bool netDownload(const std::string& url, const char* path, size_t max, std::string& err) {
+  std::string body;
+  if (!fetch(url, body) || body.size() > max) { err = "download failed"; return false; }
+  std::ofstream(gSdRoot + path, std::ios::binary) << body;
+  return true;
+}
+bool netFirmware(const std::string& url, size_t size, const uint8_t* sig, size_t sigLen, void (*progress)(int), std::string& err) {
+  std::string body;
+  if (!fetch(url, body) || body.size() != size) { err = "download failed"; return false; }
+  progress(50);
+  uint8_t hash[32];
+  Sha256 sha;
+  sha.update(body.data(), body.size());
+  sha.finish(hash);
+  if (!verifySignature(hash, sig, sigLen)) { err = "signature is not valid"; return false; }
+  return true;
+}
+}  // namespace companion
 
 // ---- BLE link stub ----
 std::mutex bleM;
@@ -84,6 +132,7 @@ int main(int, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);
   outDir = argv[1];
   gSdRoot = outDir + "/sd";
+  gStoreDir = outDir + "/store";
   std::filesystem::create_directories(gSdRoot + "/books");
   std::string book;
   for (int i = 0; i < 900; ++i) {
@@ -152,7 +201,9 @@ int main(int, char** argv) {
   step("header arrow goes back", View::Books, [] { tap(30, 40); });
   step("Home goes to the launcher", View::Launcher, [] { home(); });
 
-  step("tap opens Status", View::SysStatus, [] { tap(200, rowY(1, kL)); });
+  step("tap opens Settings", View::Settings, [] { tap(200, rowY(3, kL)); });
+  shot("06-settings");
+  step("tap opens Status", View::SysStatus, [] { tap(200, rowY(0, kS)); });
   shot("06-status");
   const uint32_t l = leftPresses, r = rightPresses;
   step("Left shows on Status", View::SysStatus, [] { press(0); });
@@ -216,6 +267,95 @@ int main(int, char** argv) {
   run(900); twice.join();
   check(view == View::Books, "a double tap opens one screen only");
   home(); run(100);
+
+  // ---- pairing ----
+  step("pairing code is shown", View::Launcher, [] { gPasskey = 4217; });
+  shot("14-pairing");
+  step("buttons do nothing while pairing", View::Launcher, [] { press(7); }, false);
+  step("code goes away", View::Launcher, [] { gPasskey = 0; });
+
+  // ---- store ----
+  linkUp = true; connectFlag = true; run(100);
+  home(); run(100);
+  step("Store lists the catalog", View::Store, [] { tap(200, rowY(1, kL)); });
+  check(catalogCount == 1 && !strcmp(catalogState(catalog[0]), "Install"), "Hello World is offered");
+  shot("15-store");
+  step("selecting installs it", View::Store, [] { tap(200, rowY(0, kS)); });
+  check(installedCount == 1 && !strcmp(catalogState(catalog[0]), "Installed"), "installed and signature accepted");
+  shot("16-store-installed");
+  static const auto sentContains = [](const char* what) {
+    std::lock_guard<std::mutex> g(bleM);
+    for (const auto& l : fromDevice) if (l.find(what) != std::string::npos) return true;
+    return false;
+  };
+  static const auto clearSent = [] { std::lock_guard<std::mutex> g(bleM); fromDevice.clear(); };
+  clearSent();
+  step("selecting it again opens it", View::App, [] { tap(200, rowY(0, kS)); });
+  check(lua.error().empty(), lua.error().empty() ? "Hello World runs" : lua.error().c_str());
+  check(sentContains("app_open"), "phone is told the app opened");
+  shot("17-hello");
+  step("Right changes the greeting", View::App, [] { press(7); });
+  step("iPhone button asks the phone", View::App, [] { tap(200, 610); });
+  check(sentContains("app_msg") && sentContains("\"ask\":\"hello\""), "phone gets the question");
+  step("phone answers", View::App, [] { phone(R"({"t":"app_msg","id":"hello","data":{"text":"Hello #1 at 12:00, online"}})"); });
+  step("internet button fetches", View::App, [] { tap(200, 700); });
+  shot("18-hello-used");
+  step("About page", View::App, [] { tap(240, 772); });
+  shot("19-hello-about");
+  step("swipe back returns to the first page", View::App, [] { swipe(80, 380, 400); });
+  step("menu over the app", View::PowerMenu, [] { press(3, 900); });
+  step("Cancel returns to the app", View::App, [] { tap(200, rowY(2, kS)); });
+  clearSent();
+  step("swipe back leaves the app", View::Launcher, [] { swipe(80, 380, 400); });
+  check(sentContains("app_close") && !appOpen, "phone is told the app closed");
+  { std::ifstream f(gSdRoot + "/apps-data/hello.json"); std::string d((std::istreambuf_iterator<char>(f)), {});
+    check(d.find("\"greeting\":2") != std::string::npos && d.find("\"opens\":1") != std::string::npos, "app data was saved"); }
+  shot("20-launcher-with-app");
+  step("installed app opens from the launcher", View::App, [] { tap(200, rowY(4, kL)); });
+  step("Home leaves it", View::Launcher, [] { home(); });
+  step("phone runs it", View::App, [] { phone(R"({"t":"run","id":"hello"})"); });
+  step("phone uninstalls it while open", View::Launcher, [] { phone(R"({"t":"uninstall","id":"hello"})"); });
+  check(installedCount == 0, "app is gone");
+
+  // Sideload over Bluetooth, then a tampered copy.
+  std::ifstream xf(gStoreDir + "/apps/hello-1.0.0.xte", std::ios::binary);
+  std::string xte((std::istreambuf_iterator<char>(xf)), {});
+  const auto push = [](const std::string& data) {
+    static const char* k = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    phone("{\"t\":\"file\",\"op\":\"begin\",\"kind\":\"app\",\"name\":\"hello.xte\",\"size\":" + std::to_string(data.size()) + "}");
+    for (size_t at = 0; at < data.size(); at += 384) {
+      const std::string c = data.substr(at, 384);
+      std::string b;
+      for (size_t i = 0; i < c.size(); i += 3) {
+        uint32_t v = 0;
+        for (int j = 0; j < 3; ++j) v = v << 8 | (i + j < c.size() ? static_cast<uint8_t>(c[i + j]) : 0);
+        for (int j = 0; j < 4; ++j) b += i + j > c.size() ? '=' : k[v >> (18 - 6 * j) & 63];
+      }
+      phone("{\"t\":\"file\",\"op\":\"data\",\"b64\":\"" + b + "\"}");
+    }
+    phone("{\"t\":\"file\",\"op\":\"end\"}");
+    run(900);
+  };
+  std::string bad = xte; bad[200] ^= 1;
+  push(bad);
+  check(installedCount == 0 && sentContains("signature is not valid"), "tampered bundle is refused");
+  push(xte);
+  check(installedCount == 1, "bundle pushed over Bluetooth installs");
+
+  // ---- settings and update ----
+  home(); run(100);
+  step("Settings", View::Settings, [] { tap(200, rowY(3, kL)); });
+  step("test Wi-Fi shows the result", View::Settings, [] { tap(200, rowY(1, kS)); });
+  shot("21-wifi");
+  step("forget asks first", View::Settings, [] { tap(200, rowY(3, kS)); });
+  step("then forgets", View::Settings, [] { tap(200, rowY(3, kS)); });
+  check(gForgot == 1, "bonds cleared once");
+  step("update screen offers the new version", View::Update, [] { tap(200, rowY(2, kS)); });
+  check(!strcmp(offered.version, "9.0.0"), "9.0.0 offered");
+  shot("22-update");
+  check(exitOf([] { tap(200, rowY(0, kS)); run(300); }) == "restart", "update installs and restarts");
+  check(gMarkedValid == 1, "running firmware was marked good first");
+  busyTitle = nullptr; setView(View::Launcher); redraw(); run(100);
 
   check(exitOf([] { press(3, 900); run(100); press(3); run(200); }) == "restart", "menu: Restart restarts");
   check(exitOf([] { tap(200, rowY(1, kS)); run(200); }) == "off", "menu: Power off releases the power latch");

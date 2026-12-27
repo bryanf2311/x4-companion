@@ -11,3 +11,4 @@ xcuserdata/
 X4Companion.xcodeproj/
 .DS_Store
 web/*.bin
+__pycache__/

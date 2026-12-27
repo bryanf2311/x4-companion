@@ -1,5 +1,6 @@
 // X4 Companion OS for the Xteink X4 Pro.
-//   Launcher: Books, Status, Light, plus apps pushed from the phone.
+//   Launcher: Books, Store, Light, Settings, installed .xte apps, pushed screens.
+//   Store and firmware updates use Wi-Fi; see APPS.md.
 //   Apps: list (tap a row to send an event to the phone), text, status.
 //   Books: .txt / .md files in /books on the SD card. Works without a phone.
 //
@@ -20,6 +21,7 @@
 // rendered to memory but never reaches the glass.
 
 #include <Arduino.h>
+#include <ArduinoJson.h>
 #include <BatteryMonitor.h>
 #include <EInkDisplay.h>
 #include <FreeInkApp.h>
@@ -27,9 +29,11 @@
 #include <InputManager.h>
 #include <PowerManager.h>
 #include <SDCardManager.h>
+#include <mbedtls/base64.h>
 #include <XteinkDetect.h>
 #include <FrontlightManager.h>
 #include <driver/gpio.h>
+#include <esp_ota_ops.h>
 #include <esp_system.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -42,17 +46,25 @@
 #include <cstdlib>
 
 #include "ble_link.h"
+#include "bundle.h"
+#include "draw.h"
 #include "fonts.h"
 #include "icons.h"
+#include "luaapp.h"
 #include "model.h"
+#include "net.h"
 #include "pager.h"
 #include "protocol.h"
 #include "text.h"
 
 SET_LOOP_TASK_STACK_SIZE(24 * 1024);
 
+// A freshly installed update stays on probation until it has run properly; if it
+// crashes first, the bootloader goes back to the previous firmware.
+extern "C" bool verifyRollbackLater() { return true; }
+
 using namespace companion;
-using App = freeink::ui::FreeInkApp<32, 16>;
+using UiApp = freeink::ui::FreeInkApp<32, 16>;
 using freeink::ui::ActionId;
 using freeink::ui::Color;
 using freeink::ui::Paint;
@@ -63,25 +75,38 @@ using freeink::ui::TextStyle;
 namespace {
 
 #ifndef COMPANION_VERSION
-#define COMPANION_VERSION "0.2.6"
+#define COMPANION_VERSION "0.3.0"
 #endif
 
 enum : ActionId { ActionSelect = 1 };
 
-// Font slots of the display target.
-enum : freeink::ui::FontId { FontSmall, FontBody, FontTitle, FontReader, FontHuge };
 
-enum class View : uint8_t { Launcher, Books, Book, AppList, AppText, AppStatus, SysStatus, PowerMenu, Light, Off };
+
+enum class View : uint8_t { Launcher, Books, Book, AppList, AppText, AppStatus, SysStatus, PowerMenu, Light, Off, Store, Settings, App, Update };
 
 constexpr int kMaxBooks = 24;
 constexpr int kBookLen = 48;
-constexpr int kMaxEntries = kMaxApps + 3;  // built-ins (Books, Status, Light) + apps
+constexpr int kBuiltIns = 4;  // Books, Store, Light, Settings
+constexpr int kMaxEntries = kBuiltIns + kMaxInstalled + kMaxApps;
+constexpr int kBundleIconPx = 48;
+constexpr int kBundleIconBytes = kBundleIconPx / 8 * kBundleIconPx;
 
 struct Entry {
   char id[kIdLen];
   char title[kTitleLen];
   char sub[40];
-  Kind kind;  // None for built-ins
+  Kind kind;  // screens pushed from the phone
+  bool installed = false;
+  const uint8_t* icon = nullptr;
+  int iconPx = kIconPx;
+};
+
+struct CatalogItem {
+  char id[24];
+  char name[40];
+  char version[12];
+  char description[64];
+  std::string url;
 };
 
 // Reader state. Used for books (SD file) and for text apps (RAM body).
@@ -102,7 +127,7 @@ struct Pager {
 EInkDisplay display(12, 11, 13, 18, 14, 6);
 InputManager buttons;
 BatteryMonitor battery;
-App* app = nullptr;
+UiApp* app = nullptr;
 
 View view = View::Launcher;
 int sel = 0;
@@ -138,12 +163,41 @@ uint8_t lightPct = 30;
 // Everything that changes what is on screen calls one of these two.
 void redraw() { dirty = true; }
 
+void sendLine(const char* text);
+void leaveApp();
+bool appOpen = false;  // an installed app is running
+
 void setView(View v) {
+  if (appOpen && v != View::App && v != View::PowerMenu) leaveApp();
   view = v;
   listTop = 0;
   viewChanged = true;
   dirty = true;
 }
+
+// Installed .xte apps and the one that is running.
+AppInfo installed[kMaxInstalled];
+uint8_t installedIcons[kMaxInstalled][kBundleIconBytes];
+int installedCount = 0;
+LuaApp lua;
+
+// Store, updates and the busy screen.
+constexpr int kMaxCatalog = 16;
+CatalogItem catalog[kMaxCatalog];
+int catalogCount = 0;
+char storeNote[96] = {};
+struct Firmware {
+  char version[12];
+  size_t size;
+  std::string url, signature;
+};
+Firmware offered{};
+char updateNote[96] = {};
+const char* busyTitle = nullptr;
+char busyText[96] = {};
+uint32_t shownPasskey = 0;
+bool forgetArmed = false;
+bool markedValid = false;
 
 // ---------- input events ----------
 
@@ -333,12 +387,30 @@ void refreshBooks() {
 
 void sendLine(const char* text) { bleSend(text); }
 
-void sendHello() {
-  char line[220];
-  snprintf(line, sizeof line,
-           "{\"t\":\"hello\",\"fw\":\"%s\",\"reset\":\"%s\",\"batt\":%d,\"sd\":%s,\"books\":%d}\n",
-           COMPANION_VERSION, bootReason, batteryPct, sdOk ? "true" : "false", bookCount);
+// {"t":<type>,"id":<app>,...}
+void sendAppEvent(const char* type, const AppInfo& info) {
+  char line[128];
+  snprintf(line, sizeof line, "{\"t\":\"%s\",\"id\":\"%s\",\"v\":\"%s\",\"type\":\"%s\"}\n", type, info.id,
+           info.version, info.phone ? "phone" : "device");
   sendLine(line);
+}
+
+void sendHello() {
+  const NetConfig net = netLoad();
+  JsonDocument doc;
+  doc["t"] = "hello";
+  doc["fw"] = COMPANION_VERSION;
+  doc["reset"] = bootReason;
+  doc["batt"] = batteryPct;
+  doc["sd"] = sdOk;
+  doc["books"] = bookCount;
+  doc["wifi"] = net.ssid;
+  doc["store"] = net.store;
+  doc["apps"] = installedCount;
+  std::string line;
+  serializeJson(doc, line);
+  line += '\n';
+  sendLine(line.c_str());
 }
 
 void sendEvent(const char* app, const char* item) {
@@ -449,6 +521,68 @@ void openBook(int index) {
   sel = index;
 }
 
+// ---------- installed apps ----------
+
+void refreshInstalled() {
+  installedCount = sdOk ? listInstalled(installed, kMaxInstalled) : 0;
+  for (int i = 0; i < installedCount; ++i) {
+    memset(installedIcons[i], 0, kBundleIconBytes);
+    char path[64];
+    snprintf(path, sizeof path, "/apps/%s/icon.bin", installed[i].id);
+    if (FsFile f = SdMan.open(path, O_RDONLY)) {
+      uint8_t head[4] = {};
+      if (f.read(head, 4) == 4 && head[0] == kBundleIconPx && head[2] == kBundleIconPx) {
+        f.read(installedIcons[i], kBundleIconBytes);
+      }
+      f.close();
+    }
+  }
+}
+
+class Host : public LuaHost {
+  bool phoneConnected() override { return bleConnected(); }
+  void phoneSend(const char* id, const std::string& json) override {
+    const std::string line = std::string("{\"t\":\"app_msg\",\"id\":\"") + id + "\",\"data\":" + json + "}\n";
+    sendLine(line.c_str());
+  }
+  bool httpGet(const std::string& url, int& status, std::string& body, std::string& err) override {
+    if (!netConnect(err)) return false;
+    const bool ok = netGet(url, body, 16 * 1024, status, err);
+    netOff();
+    return ok;
+  }
+} host;
+
+void leaveApp() {
+  appOpen = false;
+  const AppInfo info = lua.info();
+  lua.stop();
+  lua.takeRedraw();
+  sendAppEvent("app_close", info);
+}
+
+// Applies what the app asked for during its last callback.
+void afterLua() {
+  if (!appOpen) return;
+  if (lua.wantsExit()) {
+    setView(View::Launcher);
+    sel = 0;
+  } else if (lua.takeRedraw() && view == View::App) {
+    redraw();
+  }
+}
+
+void openInstalled(const char* id) {
+  AppInfo info;
+  if (!readInstalled(id, info)) return;
+  if (appOpen) leaveApp();
+  setView(View::App);
+  appOpen = true;
+  lua.start(info, host);
+  sendAppEvent("app_open", info);
+  afterLua();
+}
+
 // ---------- app navigation ----------
 
 void openTextApp(const AppSlot& a) {
@@ -479,42 +613,41 @@ bool openAppById(const char* id) {
 
 int buildLauncher(Entry* out, int cap) {
   int n = 0;
-  if (n < cap) {
-    copyStr(out[n].id, "books", kIdLen);
-    copyStr(out[n].title, "Books", kTitleLen);
-    if (sdOk) snprintf(out[n].sub, sizeof out[n].sub, "%d on SD card", bookCount);
-    else copyStr(out[n].sub, "no SD card", sizeof out[n].sub);
-    out[n].kind = Kind::None;
-    n++;
+  const auto add = [&](const char* id, const char* title, const uint8_t* icon) -> Entry* {
+    if (n >= cap) return nullptr;
+    Entry& e = out[n++];
+    e = Entry{};
+    copyStr(e.id, id, kIdLen);
+    copyStr(e.title, title, kTitleLen);
+    e.icon = icon;
+    return &e;
+  };
+  if (Entry* e = add("books", "Books", kIconBookOpen)) {
+    if (sdOk) snprintf(e->sub, sizeof e->sub, "%d on SD card", bookCount);
+    else copyStr(e->sub, "no SD card", sizeof e->sub);
   }
-  if (n < cap) {
-    copyStr(out[n].id, "status", kIdLen);
-    copyStr(out[n].title, "Status", kTitleLen);
-    copyStr(out[n].sub, "firmware, battery, connection", sizeof out[n].sub);
-    out[n].kind = Kind::None;
-    n++;
-  }
-  if (n < cap) {
-    copyStr(out[n].id, "light", kIdLen);
-    copyStr(out[n].title, "Light", kTitleLen);
-    snprintf(out[n].sub, sizeof out[n].sub, "brightness %d%%", lightPct);
-    out[n].kind = Kind::None;
-    n++;
+  if (Entry* e = add("store", "Store", kIconList)) copyStr(e->sub, "get apps over Wi-Fi", sizeof e->sub);
+  if (Entry* e = add("light", "Light", kIconSun)) snprintf(e->sub, sizeof e->sub, "brightness %d%%", lightPct);
+  if (Entry* e = add("settings", "Settings", kIconActivity)) copyStr(e->sub, "status, Wi-Fi, updates", sizeof e->sub);
+  for (int i = 0; i < installedCount; ++i) {
+    if (Entry* e = add(installed[i].id, installed[i].name, installedIcons[i])) {
+      e->installed = true;
+      e->iconPx = kBundleIconPx;
+      snprintf(e->sub, sizeof e->sub, "version %s", installed[i].version);
+    }
   }
   AppSlot* apps[kMaxApps];
-  int m = gApps.ordered(apps, kMaxApps);
-  for (int i = 0; i < m && n < cap; ++i) {
-    AppSlot* a = apps[i];
-    copyStr(out[n].id, a->id, kIdLen);
-    copyStr(out[n].title, a->title, kTitleLen);
-    switch (a->kind) {
-      case Kind::List: snprintf(out[n].sub, sizeof out[n].sub, "%d items", a->itemCount); break;
-      case Kind::Text: copyStr(out[n].sub, "message", sizeof out[n].sub); break;
-      case Kind::Status: copyStr(out[n].sub, "status", sizeof out[n].sub); break;
-      default: copyStr(out[n].sub, "", sizeof out[n].sub); break;
-    }
-    out[n].kind = a->kind;
-    n++;
+  const int m = gApps.ordered(apps, kMaxApps);
+  for (int i = 0; i < m; ++i) {
+    const AppSlot* a = apps[i];
+    const uint8_t* icon = a->kind == Kind::List ? kIconList
+                          : a->kind == Kind::Text ? kIconMessageSquareText
+                                                  : kIconGauge;
+    Entry* e = add(a->id, a->title, icon);
+    if (!e) break;
+    e->kind = a->kind;
+    if (a->kind == Kind::List) snprintf(e->sub, sizeof e->sub, "%d items", a->itemCount);
+    else copyStr(e->sub, a->kind == Kind::Text ? "message" : "status", sizeof e->sub);
   }
   return n;
 }
@@ -527,6 +660,9 @@ int launcherCount() {
 int currentListCount() {
   switch (view) {
     case View::Launcher: return launcherCount();
+    case View::Store: return catalogCount;
+    case View::Settings: return 4;
+    case View::Update: return offered.version[0] ? 2 : 0;
     case View::Books: return bookCount;
     case View::PowerMenu: return kPowerMenuCount;
     case View::AppList: {
@@ -537,25 +673,217 @@ int currentListCount() {
   }
 }
 
+// ---------- store and updates ----------
+
+void drawIfDirty();
+void markRunningFirmwareGood();
+
+// Shows a notice before an operation that blocks for a while.
+void showBusy(const char* title, const char* text) {
+  busyTitle = title;
+  copyStr(busyText, text, sizeof busyText);
+  viewChanged = true;
+  redraw();
+  drawIfDirty();
+}
+
+void endBusy() {
+  busyTitle = nullptr;
+  viewChanged = true;
+  redraw();
+}
+
+bool newer(const char* a, const char* b) {
+  int x[3] = {}, y[3] = {};
+  sscanf(a, "%d.%d.%d", &x[0], &x[1], &x[2]);
+  sscanf(b, "%d.%d.%d", &y[0], &y[1], &y[2]);
+  for (int i = 0; i < 3; ++i) {
+    if (x[i] != y[i]) return x[i] > y[i];
+  }
+  return false;
+}
+
+// Connects and reads index.json. On failure `why` says what went wrong.
+bool fetchIndex(JsonDocument& doc, std::string& why) {
+  const NetConfig net = netLoad();
+  if (net.store.empty()) {
+    why = "Set the store address in the phone app first";
+    return false;
+  }
+  if (!netConnect(why)) return false;
+  std::string body;
+  int status = 0;
+  const bool ok = netGet(net.store + "/index.json", body, 32 * 1024, status, why);
+  netOff();
+  if (!ok) return false;
+  if (status != 200) {
+    why = "Store answered " + std::to_string(status);
+    return false;
+  }
+  if (deserializeJson(doc, body)) {
+    why = "Store sent an unreadable list";
+    return false;
+  }
+  return true;
+}
+
+void loadStore() {
+  catalogCount = 0;
+  storeNote[0] = '\0';
+  showBusy("Store", "Connecting...");
+  JsonDocument doc;
+  std::string why;
+  if (fetchIndex(doc, why)) {
+    for (JsonObjectConst a : doc["apps"].as<JsonArrayConst>()) {
+      if (catalogCount >= kMaxCatalog) break;
+      CatalogItem& c = catalog[catalogCount];
+      const char* id = a["id"] | "";
+      if (!validAppId(id)) continue;
+      copyStr(c.id, id, sizeof c.id);
+      copyDisplay(c.name, a["name"] | id, sizeof c.name);
+      copyDisplay(c.version, a["version"] | "", sizeof c.version);
+      copyDisplay(c.description, a["description"] | "", sizeof c.description);
+      c.url = a["url"] | "";
+      catalogCount++;
+    }
+    if (catalogCount == 0) copyStr(storeNote, "The store is empty", sizeof storeNote);
+  } else {
+    copyDisplay(storeNote, why.c_str(), sizeof storeNote);
+  }
+  endBusy();
+}
+
+// "Install", "Update" or "Installed".
+const char* catalogState(const CatalogItem& c) {
+  for (int i = 0; i < installedCount; ++i) {
+    if (!strcmp(installed[i].id, c.id)) return newer(c.version, installed[i].version) ? "Update" : "Installed";
+  }
+  return "Install";
+}
+
+void installFromStore(int i) {
+  if (!sdOk) return;
+  const CatalogItem& c = catalog[i];
+  if (!strcmp(catalogState(c), "Installed")) {
+    openInstalled(c.id);
+    return;
+  }
+  showBusy(c.name, "Downloading...");
+  std::string why;
+  char err[64] = {};
+  bool ok = netConnect(why);
+  if (ok) {
+    SdMan.ensureDirectoryExists("/apps");
+    ok = netDownload(netLoad().store + "/" + c.url, kIncomingBundle, kMaxBundle, why);
+    netOff();
+  }
+  if (ok && !installBundle(kIncomingBundle, err, sizeof err)) {
+    ok = false;
+    why = err;
+  }
+  SdMan.remove(kIncomingBundle);
+  if (ok) storeNote[0] = '\0';
+  else copyDisplay(storeNote, why.c_str(), sizeof storeNote);
+  refreshInstalled();
+  endBusy();
+}
+
+void checkForUpdate() {
+  offered = Firmware{};
+  showBusy("Firmware update", "Checking...");
+  JsonDocument doc;
+  std::string why;
+  if (fetchIndex(doc, why)) {
+    JsonObjectConst f = doc["firmware"];
+    const char* version = f["version"] | "";
+    if (*version && newer(version, COMPANION_VERSION)) {
+      copyStr(offered.version, version, sizeof offered.version);
+      offered.size = f["size"] | 0;
+      offered.url = f["url"] | "";
+      offered.signature = f["signature"] | "";
+      updateNote[0] = '\0';
+    } else {
+      snprintf(updateNote, sizeof updateNote, "Version %s is the newest", COMPANION_VERSION);
+    }
+  } else {
+    copyDisplay(updateNote, why.c_str(), sizeof updateNote);
+  }
+  endBusy();
+}
+
+void updateProgress(int percent) {
+  char text[32];
+  snprintf(text, sizeof text, "Downloading... %d%%", percent);
+  showBusy("Firmware update", text);
+}
+
+void installUpdate() {
+  uint8_t sig[128];
+  size_t sigLen = 0;
+  std::string why = "bad signature in the store list";
+  showBusy("Firmware update", "Downloading... Keep the X4 on.");
+  bool ok = mbedtls_base64_decode(sig, sizeof sig, &sigLen,
+                                  reinterpret_cast<const unsigned char*>(offered.signature.data()),
+                                  offered.signature.size()) == 0;
+  if (ok) ok = netConnect(why);
+  if (ok) {
+    markRunningFirmwareGood();  // or the new image could not be rolled back to this one
+    ok = netFirmware(netLoad().store + "/" + offered.url, offered.size, sig, sigLen, updateProgress, why);
+    netOff();
+  }
+  if (ok) {
+    showBusy("Firmware update", "Installed. Restarting...");
+    esp_restart();
+  }
+  copyDisplay(updateNote, why.c_str(), sizeof updateNote);
+  offered = Firmware{};
+  endBusy();
+}
+
+void openUpdate() {
+  setView(View::Update);
+  sel = 0;
+  checkForUpdate();
+}
+
+void testWifi() {
+  showBusy("Wi-Fi", "Joining...");
+  std::string message;
+  const bool ok = netConnect(message);
+  netOff();
+  JsonDocument doc;
+  doc["t"] = "wifistate";
+  doc["ok"] = ok;
+  doc["msg"] = ok ? "Connected, " + message : message;
+  std::string line;
+  serializeJson(doc, line);
+  line += '\n';
+  sendLine(line.c_str());
+  snprintf(updateNote, sizeof updateNote, "%s", "");
+  endBusy();
+}
+
 void openEntry(const Entry& e) {
-  if (!strcmp(e.id, "books")) {
+  if (e.installed) {
+    openInstalled(e.id);
+  } else if (e.kind != Kind::None) {
+    openAppById(e.id);
+  } else if (!strcmp(e.id, "books")) {
     refreshBooks();
     setView(View::Books);
     sel = 0;
-    return;
-  }
-  if (!strcmp(e.id, "status")) {
-    refreshBattery();
-    setView(View::SysStatus);
+  } else if (!strcmp(e.id, "store")) {
+    setView(View::Store);
     sel = 0;
-    return;
-  }
-  if (!strcmp(e.id, "light")) {
+    loadStore();
+  } else if (!strcmp(e.id, "light")) {
     setView(View::Light);
     sel = 0;
-    return;
+  } else {
+    forgetArmed = false;
+    setView(View::Settings);
+    sel = 0;
   }
-  openAppById(e.id);
 }
 
 // The open app may have been removed or replaced: keep the screen consistent.
@@ -589,6 +917,19 @@ void goBack() {
     }
     case View::Launcher:
     case View::Off: return;
+    case View::App:
+      if (lua.back()) {
+        afterLua();
+      } else {
+        setView(View::Launcher);
+        sel = 0;
+      }
+      return;
+    case View::SysStatus:
+    case View::Update:
+      setView(View::Settings);
+      sel = 0;
+      return;
     default:
       setView(View::Launcher);
       sel = 0;
@@ -613,58 +954,32 @@ void afterModelChange(const char* changedId) {
 
 // ---------- drawing ----------
 
-constexpr int kMargin = 20;
-constexpr int kHeaderHeight = 84;
 constexpr int kRowHeight = 73;
 constexpr int kRowGap = 10;
 
-void text(App::ScreenType& screen, Rect r, const char* s, freeink::ui::FontId font, TextAlign align = TextAlign::Left,
+void text(UiApp::ScreenType& screen, Rect r, const char* s, freeink::ui::FontId font, TextAlign align = TextAlign::Left,
           Color color = Color::Black, int lines = 1) {
-  TextStyle style;
-  style.font = font;
-  style.align = align;
-  style.color = color;
-  style.maxLines = static_cast<uint8_t>(lines);
-  screen.target().text(r, s, style);
+  drawString(screen.target(), r, s, font, align, color, lines);
 }
 
-int textWidth(App::ScreenType& screen, const char* s, freeink::ui::FontId font) {
-  TextStyle style;
-  style.font = font;
-  return screen.target().measureText(font, s, style).width;
+int textWidth(UiApp::ScreenType& screen, const char* s, freeink::ui::FontId font) {
+  return stringWidth(screen.target(), s, font);
 }
 
 Rect rect(int x, int y, int w, int h) { return freeink::ui::makeRect(x, y, w, h); }
 
-void icon(App::ScreenType& screen, const uint8_t* bits, int cx, int cy, Color color) {
-  freeink::ui::BitmapRef ref;
-  ref.data = bits;
-  ref.width = ref.height = kIconPx;
-  screen.target().bitmap(rect(cx - kIconPx / 2, cy - kIconPx / 2, kIconPx, kIconPx), ref,
-                         freeink::ui::BitmapMode::Center, Paint::solid(color));
+void icon(UiApp::ScreenType& screen, const uint8_t* bits, int cx, int cy, Color color, int px = kIconPx) {
+  drawBits(screen.target(), cx - px / 2, cy - px / 2, px, px, bits, color);
 }
 
 int screenWidth() { return app->device().width; }
 int screenHeight() { return app->device().height; }
 
-// Title band. `back` draws the back arrow; `right` is a short note on the right.
-void drawHeader(App::ScreenType& screen, const char* title, const char* right, bool back = true) {
-  int x = kMargin;
-  if (back) {
-    icon(screen, kIconChevronLeft, x + 12, kHeaderHeight / 2, Color::Black);
-    x += 38;
-  }
-  int rightWidth = 0;
-  if (right && *right) {
-    rightWidth = textWidth(screen, right, FontSmall) + 12;
-    text(screen, rect(screenWidth() - kMargin - rightWidth, 0, rightWidth, kHeaderHeight), right, FontSmall,
-         TextAlign::Right);
-  }
-  text(screen, rect(x, 0, screenWidth() - kMargin - rightWidth - x, kHeaderHeight), title, FontTitle);
-  screen.target().fill(rect(kMargin, kHeaderHeight - 3, screenWidth() - 2 * kMargin, 3), Paint::solid(Color::Black));
+void drawHeader(UiApp::ScreenType& screen, const char* title, const char* right, bool back = true) {
+  drawTitleBar(screen.target(), screenWidth(), title, right, back);
 }
 
-void drawBattery(App::ScreenType& screen, int right, int cy) {
+void drawBattery(UiApp::ScreenType& screen, int right, int cy) {
   if (batteryPct < 0) return;
   char label[8];
   snprintf(label, sizeof label, "%d%%", batteryPct);
@@ -680,11 +995,12 @@ struct Card {
   const char* title = "";
   const char* sub = nullptr;
   const uint8_t* icon = nullptr;
+  int iconPx = kIconPx;
 };
 
 // Rounded cards, one per row. The selected card is black. Keeps `sel` in view.
 template <typename GetCard>
-void drawCards(App::ScreenType& screen, int count, int top, GetCard&& card) {
+void drawCards(UiApp::ScreenType& screen, int count, int top, GetCard&& card) {
   const int footer = 40;
   const int visible = (screenHeight() - top - footer + kRowGap) / (kRowHeight + kRowGap);
   if (sel < listTop) listTop = sel;
@@ -703,7 +1019,7 @@ void drawCards(App::ScreenType& screen, int count, int top, GetCard&& card) {
     if (c.icon) {
       const Rect tile = rect(r.x + 12, y + 12, 50, 50);
       screen.target().fill(tile, Paint::solid(ink), 12);
-      icon(screen, c.icon, tile.x + 25, tile.y + 25, on ? Color::Black : Color::White);
+      icon(screen, c.icon, tile.x + 25, tile.y + 25, on ? Color::Black : Color::White, c.iconPx);
       x = tile.x + 50 + 16;
     }
     const int w = r.right() - 16 - x;
@@ -725,7 +1041,7 @@ void drawCards(App::ScreenType& screen, int count, int top, GetCard&& card) {
 }
 
 // Centered icon with a short message.
-void drawNotice(App::ScreenType& screen, const uint8_t* bits, const char* title, const char* message) {
+void drawNotice(UiApp::ScreenType& screen, const uint8_t* bits, const char* title, const char* message) {
   const int cx = screenWidth() / 2;
   const int y = screenHeight() / 2 - 120;
   screen.target().fill(rect(cx - 40, y, 80, 80), Paint::solid(Color::Black), 20);
@@ -736,11 +1052,11 @@ void drawNotice(App::ScreenType& screen, const uint8_t* bits, const char* title,
   text(screen, rect(48, y + 138, width, 28 * lines), message, FontSmall, TextAlign::Center, Color::Black, lines);
 }
 
-void drawRemoved(App::ScreenType& screen) {
+void drawRemoved(UiApp::ScreenType& screen) {
   drawNotice(screen, kIconX, "App removed", "Press the home pad to go to the launcher.");
 }
 
-void renderLauncher(App::ScreenType& screen) {
+void renderLauncher(UiApp::ScreenType& screen) {
   text(screen, rect(kMargin, 8, 330, 48), "X4 Companion", FontTitle);
   const bool linked = bleConnected();
   const Rect dot = rect(kMargin + 2, 67, 14, 14);
@@ -756,17 +1072,13 @@ void renderLauncher(App::ScreenType& screen) {
     Card c;
     c.title = e.title;
     c.sub = e.sub;
-    switch (e.kind) {
-      case Kind::List: c.icon = kIconList; break;
-      case Kind::Text: c.icon = kIconMessageSquareText; break;
-      case Kind::Status: c.icon = kIconGauge; break;
-      default: c.icon = i == 0 ? kIconBookOpen : i == 1 ? kIconActivity : kIconSun; break;
-    }
+    c.icon = e.icon;
+    c.iconPx = e.iconPx;
     return c;
   });
 }
 
-void renderBooks(App::ScreenType& screen) {
+void renderBooks(UiApp::ScreenType& screen) {
   char note[16];
   snprintf(note, sizeof note, "%d", bookCount);
   drawHeader(screen, "Books", bookCount ? note : nullptr);
@@ -786,7 +1098,7 @@ void renderBooks(App::ScreenType& screen) {
   });
 }
 
-void renderPager(App::ScreenType& screen) {
+void renderPager(UiApp::ScreenType& screen) {
   const int right = screenWidth() - kReaderMargin;
   icon(screen, kIconChevronLeft, kReaderMargin + 4, 32, Color::Black);
   char note[12];
@@ -816,7 +1128,7 @@ void renderPager(App::ScreenType& screen) {
                        Paint::solid(Color::Black), 3);
 }
 
-void renderAppList(App::ScreenType& screen) {
+void renderAppList(UiApp::ScreenType& screen) {
   AppSlot* a = gApps.find(appId);
   if (!a) return drawRemoved(screen);
   drawHeader(screen, a->title, nullptr);
@@ -830,7 +1142,7 @@ void renderAppList(App::ScreenType& screen) {
 }
 
 // Key / value rows. A pair too wide for one line is stacked, and long values wrap.
-void drawRows(App::ScreenType& screen, const Row* rows, int count) {
+void drawRows(UiApp::ScreenType& screen, const Row* rows, int count) {
   const int width = screenWidth() - 2 * kMargin;
   int y = kHeaderHeight + 6;
   int i = listTop;
@@ -854,7 +1166,7 @@ void drawRows(App::ScreenType& screen, const Row* rows, int count) {
   moreBelow = i < count;
 }
 
-void renderAppStatus(App::ScreenType& screen) {
+void renderAppStatus(UiApp::ScreenType& screen) {
   AppSlot* a = gApps.find(appId);
   if (!a) return drawRemoved(screen);
   drawHeader(screen, a->title, nullptr);
@@ -862,8 +1174,8 @@ void renderAppStatus(App::ScreenType& screen) {
   drawRows(screen, a->rows, a->rowCount);
 }
 
-void renderSysStatus(App::ScreenType& screen) {
-  Row rows[9];
+void renderSysStatus(UiApp::ScreenType& screen) {
+  Row rows[10];
   int n = 0;
   const auto add = [&](const char* key, const char* value) {
     copyStr(rows[n].key, key, kKeyLen);
@@ -877,6 +1189,8 @@ void renderSysStatus(App::ScreenType& screen) {
   add("Battery", v);
   add("Phone", bleConnected() ? "connected" : "not connected");
   add("Last disconnect", lastDisconnect);
+  const NetConfig net = netLoad();
+  add("Wi-Fi", net.ssid.empty() ? "not set" : net.ssid.c_str());
   add("SD card", sdOk ? "ready" : "not found");
   snprintf(v, sizeof v, "%d", bookCount);
   add("Books", v);
@@ -891,7 +1205,7 @@ void renderSysStatus(App::ScreenType& screen) {
   drawRows(screen, rows, n);
 }
 
-void renderPowerMenu(App::ScreenType& screen) {
+void renderPowerMenu(UiApp::ScreenType& screen) {
   static const Card kCards[kPowerMenuCount] = {
       {"Restart", "Reboot the X4", kIconRotateCcw},
       {"Power off", "On USB power it sleeps instead", kIconPower},
@@ -903,7 +1217,7 @@ void renderPowerMenu(App::ScreenType& screen) {
        "Left / Right to choose, then click power.\nOr tap an item.", FontSmall, TextAlign::Center, Color::Black, 2);
 }
 
-void renderLight(App::ScreenType& screen) {
+void renderLight(UiApp::ScreenType& screen) {
   drawHeader(screen, "Light", nullptr);
   char pct[8];
   snprintf(pct, sizeof pct, "%d%%", lightPct);
@@ -919,8 +1233,82 @@ void renderLight(App::ScreenType& screen) {
   text(screen, rect(screenWidth() - 240, 496, 200, 28), "Right: brighter", FontSmall, TextAlign::Right);
 }
 
-void screenFn(App::ScreenType& screen, void*) {
+void renderStore(UiApp::ScreenType& screen) {
+  drawHeader(screen, "Store", nullptr);
+  if (catalogCount == 0) {
+    return drawNotice(screen, kIconList, "Nothing to show", storeNote[0] ? storeNote : "Press home and try again.");
+  }
+  static char sub[kMaxCatalog][96];
+  int top = kHeaderHeight + 16;
+  if (storeNote[0]) {
+    text(screen, rect(kMargin, top - 6, screenWidth() - 2 * kMargin, 28), storeNote, FontSmall);
+    top += 30;
+  }
+  drawCards(screen, catalogCount, top, [&](int i) {
+    const CatalogItem& c = catalog[i];
+    snprintf(sub[i], sizeof sub[i], "%s  %s  %s", catalogState(c), c.version, c.description);
+    Card card;
+    card.title = c.name;
+    card.sub = sub[i];
+    return card;
+  });
+}
+
+void renderSettings(UiApp::ScreenType& screen) {
+  drawHeader(screen, "Settings", nullptr);
+  static char wifi[64];
+  const NetConfig net = netLoad();
+  snprintf(wifi, sizeof wifi, "%s", net.ssid.empty() ? "not set: use the phone app" : net.ssid.c_str());
+  const Card cards[4] = {
+      {"Status", "firmware " COMPANION_VERSION ", battery, buttons", kIconActivity},
+      {"Test Wi-Fi", wifi, kIconGauge},
+      {"Firmware update", "check the store", kIconRotateCcw},
+      {"Forget paired phone", forgetArmed ? "Select again to confirm" : "pair a different phone", kIconX},
+  };
+  drawCards(screen, 4, kHeaderHeight + 16, [&](int i) { return cards[i]; });
+  if (updateNote[0]) {
+    text(screen, rect(kMargin, screenHeight() - 90, screenWidth() - 2 * kMargin, 56), updateNote, FontSmall,
+         TextAlign::Center, Color::Black, 2);
+  }
+}
+
+void renderUpdate(UiApp::ScreenType& screen) {
+  drawHeader(screen, "Update", nullptr);
+  if (!offered.version[0]) return drawNotice(screen, kIconRotateCcw, "No update", updateNote);
+  static char title[32];
+  snprintf(title, sizeof title, "Install %s", offered.version);
+  const Card cards[2] = {{title, "You have " COMPANION_VERSION, kIconRotateCcw}, {"Cancel", "Go back", kIconX}};
+  drawCards(screen, 2, kHeaderHeight + 16, [&](int i) { return cards[i]; });
+}
+
+void renderApp(UiApp::ScreenType& screen) {
+  if (lua.error().empty()) lua.draw(screen.target());
+  if (!lua.error().empty()) {
+    screen.target().fill(rect(0, 0, screenWidth(), screenHeight()), Paint::solid(Color::White));
+    drawHeader(screen, lua.info().name, nullptr);
+    static char why[200];
+    copyDisplay(why, lua.error().c_str(), sizeof why);
+    drawNotice(screen, kIconX, "App stopped", why);
+  }
+}
+
+void renderPairing(UiApp::ScreenType& screen) {
+  drawHeader(screen, "Pair phone", nullptr, false);
+  char code[8];
+  snprintf(code, sizeof code, "%06lu", static_cast<unsigned long>(shownPasskey));
+  text(screen, rect(0, 240, screenWidth(), 160), code, FontHuge, TextAlign::Center);
+  text(screen, rect(40, 440, screenWidth() - 80, 84), "Type this code on your iPhone to pair it with this X4.",
+       FontBody, TextAlign::Center, Color::Black, 3);
+}
+
+void screenFn(UiApp::ScreenType& screen, void*) {
+  if (shownPasskey) return renderPairing(screen);
+  if (busyTitle) return drawNotice(screen, kIconRotateCcw, busyTitle, busyText);
   switch (view) {
+    case View::Store: renderStore(screen); break;
+    case View::Settings: renderSettings(screen); break;
+    case View::Update: renderUpdate(screen); break;
+    case View::App: renderApp(screen); break;
     case View::Launcher: renderLauncher(screen); break;
     case View::Books: renderBooks(screen); break;
     case View::Book:
@@ -943,10 +1331,11 @@ constexpr int kFullEvery = 10;
 void drawIfDirty() {
   if (!dirty) return;
   dirty = false;
-  const bool wholePage = viewChanged || view == View::Book || view == View::AppText;
+  const bool wholePage = !busyTitle && (viewChanged || view == View::Book || view == View::AppText);
   const bool full = wholePage && fastRefreshes >= kFullEvery;
   app->invalidate(full ? freeink::ui::RefreshHint::Full : freeink::ui::RefreshHint::Fast);
   app->render();
+  if (appOpen) lua.takeRedraw();  // a redraw asked for while drawing would never end
   const auto hint = app->lastRenderRefreshHint();
   freeink::ui::present(display, hint);
   fastRefreshes = hint == freeink::ui::RefreshHint::Full ? 0 : fastRefreshes + 1;
@@ -957,6 +1346,12 @@ void drawIfDirty() {
 }
 
 // ---------- power ----------
+
+void markRunningFirmwareGood() {
+  if (markedValid) return;
+  markedValid = true;
+  esp_ota_mark_app_valid_cancel_rollback();
+}
 
 // Keep the power latch (BoardConfig power.latch0, GPIO1 on the X4 Pro) asserted
 // through deep sleep. Without an armed hold the pad floats after sleep isolates it.
@@ -972,6 +1367,8 @@ void holdLatchForSleep() {
 
 // Deep sleep until the power button is pressed again. Does not return.
 [[noreturn]] void enterSleep(bool keepLatch) {
+  markRunningFirmwareGood();  // waking from sleep must not count as a failed start
+  if (appOpen) lua.stop();    // lets the app save
   xSemaphoreTake(i2cLock, portMAX_DELAY);  // stops touchTask for good
   frontlight.prepareForDeepSleep();
   buttons.prepareForDeepSleep();
@@ -1012,7 +1409,11 @@ void activate(int i) {
   }
   switch (view) {
     case View::PowerMenu:
-      if (i == 0) esp_restart();  // setup() re-asserts the power latch
+      if (i == 0) {
+        markRunningFirmwareGood();
+        if (appOpen) lua.stop();
+        esp_restart();  // setup() re-asserts the power latch
+      }
       else if (i == 1) powerOff();
       else goBack();
       break;
@@ -1023,6 +1424,37 @@ void activate(int i) {
       break;
     }
     case View::Books: openBook(i); break;
+    case View::Store: installFromStore(i); break;
+    case View::Settings:
+      if (i != 3) forgetArmed = false;
+      updateNote[0] = '\0';
+      if (i == 0) {
+        refreshBattery();
+        setView(View::SysStatus);
+        sel = 0;
+      } else if (i == 1) {
+        std::string message;
+        showBusy("Wi-Fi", "Joining...");
+        const bool ok = netConnect(message);
+        netOff();
+        snprintf(updateNote, sizeof updateNote, "%s%s", ok ? "Connected, " : "", message.c_str());
+        endBusy();
+      } else if (i == 2) {
+        openUpdate();
+      } else if (!forgetArmed) {
+        forgetArmed = true;
+        redraw();
+      } else {
+        forgetArmed = false;
+        bleForgetBonds();
+        copyStr(updateNote, "Also choose Forget This Device in iPhone Settings > Bluetooth", sizeof updateNote);
+        redraw();
+      }
+      break;
+    case View::Update:
+      if (i == 0) installUpdate();
+      else goBack();
+      break;
     case View::AppList:
       if (AppSlot* a = gApps.find(appId)) sendEvent(appId, a->items[i].id);
       break;
@@ -1037,6 +1469,10 @@ void onSelect(const freeink::ui::ActionEvent& ev, void*) {
 
 void move(int delta) {
   switch (view) {
+    case View::App:
+      lua.button(delta < 0 ? "left" : "right");
+      afterLua();
+      return;
     case View::Light: adjustLight(delta * 10); return;
     case View::Book:
     case View::AppText:
@@ -1062,6 +1498,9 @@ void handleTap(float nx, float ny) {
   const freeink::ui::Point p = freeink::ui::touchToLogical(app->device(), nx, ny);
   if (view != View::Launcher && p.y < kHeaderHeight && p.x < screenWidth() / 3) {
     goBack();  // the header arrow
+  } else if (view == View::App) {
+    lua.tap(p.x, p.y);
+    afterLua();
   } else if (view == View::Book || view == View::AppText) {
     if (p.x < screenWidth() / 2) pagerPrev();
     else pagerNext();
@@ -1075,6 +1514,7 @@ void handleTap(float nx, float ny) {
 }
 
 void handleInput(const InputEvent& ev) {
+  if (shownPasskey) return;  // the pairing code is up
   // Made while another screen was still showing, so not meant for this one.
   const bool stale = viewChanged || static_cast<int32_t>(ev.at - viewShownAt) < 0;
   switch (ev.type) {
@@ -1096,6 +1536,26 @@ void handleInput(const InputEvent& ev) {
 // The phone connected or disconnected.
 void linkChanged() {
   if (view == View::Launcher || view == View::SysStatus) redraw();
+  if (appOpen) {
+    if (bleConnected()) sendAppEvent("app_open", lua.info());
+    lua.phone(bleConnected());
+    afterLua();
+  }
+}
+
+void appsChanged(const char* removed) {
+  if (appOpen && (!*removed || !strcmp(removed, lua.info().id))) {
+    AppInfo now;
+    const bool gone = !readInstalled(lua.info().id, now);
+    if (gone || strcmp(now.version, lua.info().version)) {
+      setView(View::Launcher);
+      sel = 0;
+    }
+  }
+  refreshInstalled();
+  const int count = currentListCount();
+  if (count > 0 && sel >= count && view == View::Launcher) sel = count - 1;
+  if (view == View::Launcher || view == View::Store) redraw();
 }
 
 void handleIncoming() {
@@ -1103,10 +1563,28 @@ void handleIncoming() {
   while (bleTakeLine(line)) {
     Result r;
     handleLine(line, r);
-    if (r.reply[0]) sendLine(r.reply);
-    if (r.wantHello) sendHello();
+    if (r.hasMsg) {
+      const bool open = appOpen && lua.running() && !strcmp(r.msgId, lua.info().id) &&
+                        (lua.info().permissions & PermPhone);
+      r.reply = open ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"app is not open\"}\n";
+    }
+    if (!r.reply.empty()) sendLine(r.reply.c_str());
+    if (r.hasMsg && appOpen && !strcmp(r.msgId, lua.info().id) && (lua.info().permissions & PermPhone)) {
+      lua.message(r.msg);
+      afterLua();
+    }
+    if (r.wantHello) {
+      sendHello();
+      // The phone asks once it is listening, so it cannot have missed this.
+      if (appOpen) sendAppEvent("app_open", lua.info());
+    }
     if (r.changed) afterModelChange(r.changedId);
     if (r.hasOpen) openAppById(r.openId);
+    if (r.appsChanged) appsChanged(r.appsId);
+    if (r.hasRun) openInstalled(r.runId);
+    if (r.wantOta) openUpdate();
+    if (r.netChanged && (view == View::Settings || view == View::SysStatus)) redraw();
+    if (r.netTest) testWifi();
     if (r.filesChanged) {
       refreshBooks();
       if (view == View::Books && sel >= bookCount) sel = 0;
@@ -1142,6 +1620,8 @@ void setup() {
     SdMan.ensureDirectoryExists("/books");
     SdMan.ensureDirectoryExists("/books/.pos");
     refreshBooks();
+    SdMan.ensureDirectoryExists("/apps");
+    refreshInstalled();
   }
   refreshBattery();
 
@@ -1152,7 +1632,7 @@ void setup() {
   target.setFont(FontTitle, kTitleFont);
   target.setFont(FontReader, kReaderFont);
   target.setFont(FontHuge, kHugeFont);
-  static App appInstance(target, target.deviceContext());
+  static UiApp appInstance(target, target.deviceContext());
   app = &appInstance;
   app->setClearColor(freeink::ui::Color::White);
   app->setScreen(screenFn, nullptr);
@@ -1185,6 +1665,18 @@ void loop() {
     refreshBattery();
     if (batteryPct != before) redraw();
   }
+
+  if (blePasskey() != shownPasskey) {
+    shownPasskey = blePasskey();
+    viewChanged = true;
+    redraw();
+  }
+
+  if (appOpen) {
+    lua.poll(millis());
+    afterLua();
+  }
+  if (!markedValid && millis() > 20000) markRunningFirmwareGood();
 
   InputEvent ev;
   while (xQueueReceive(inputQueue, &ev, 0) == pdTRUE) handleInput(ev);

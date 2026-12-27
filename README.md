@@ -1,4 +1,4 @@
-# X4 Companion (v0.2.6)
+# X4 Companion (v0.3.0)
 
 An open companion OS for the Xteink X4 Pro (e-ink). The iPhone is the brain:
 it pushes apps, AI channel status and books to the X4 over Bluetooth Low Energy.
@@ -9,13 +9,23 @@ shows the last apps the phone sent. Built on the FreeInk SDK (MIT).
 firmware/   ESP32-S3 firmware (PlatformIO, FreeInk SDK vendored under vendor/)
 ios/        SwiftUI app (XcodeGen project + IPA script)
 web/        browser flasher page (ESP Web Tools)
+apps/       apps for the X4 (each folder becomes a signed .xte bundle)
+store/      publish tool and read-only server for the Store and firmware updates
 PROTOCOL.md BLE message format
+APPS.md     app bundles, app APIs, Store and update formats
 BACKEND.md  contract for your own AI backend
 ```
 
 ## What it does
 
-- **Launcher:** Books, Status, and every app the phone has pushed.
+- **Launcher:** Books, Store, Light, Settings, installed apps, and screens the phone has pushed.
+- **Apps:** `.xte` bundles with a Lua script that runs on the X4 and, optionally, a
+  `phone.js` that runs inside the iPhone app. Bundles must be signed. See APPS.md.
+- **Store:** install and update apps over Wi-Fi on the X4, or from the iPhone app.
+- **Firmware updates:** Settings, Firmware update. Images are signature-checked, and a
+  new image that crashes early is rolled back.
+- **Paired Bluetooth:** the X4 shows a 6-digit code the first time. The iPhone app
+  reconnects on its own when the X4 wakes.
 - **AI channels:** the phone syncs your backend's channels as a list app. Tap a
   channel on the X4 and the phone loads its recent messages. Send replies from the phone.
 - **Custom apps:** list, text, or status apps defined as JSON in the iPhone app.
@@ -79,10 +89,25 @@ TEAM_ID=YOURTEAMID BUNDLE_ID=com.yourname.x4companion ./scripts/build-ipa.sh
 ## 3. Use it
 
 1. Power the X4 Pro. It advertises as `X4 Companion`.
-2. In the iPhone app, open **Device** and tap **Connect**.
-3. Open **Settings** and enter your AI backend URL (see BACKEND.md). Optional token.
-4. Open **Apps** and tap **Sync AI channels to device**. Tap a channel on the X4.
-5. Open **Books** to send a `.txt` or `.md` file to the X4.
+2. In the iPhone app, connect. Type the 6-digit code from the X4 screen. If iOS has an
+   old entry, first choose Forget This Device in Settings, Bluetooth.
+3. In the app's **Settings**, enter your Wi-Fi network (2.4 GHz) and the Store address.
+4. Open **Store** on the X4 or in the app and install Hello World.
+5. Do not swipe the iPhone app away: iOS then stops reconnecting until you open it again.
+
+A sleeping X4 cannot be reached. It reconnects after you wake it. Reflashing over USB
+erases the pairing and Wi-Fi settings.
+
+## Run your own Store
+
+```sh
+openssl ecparam -genkey -name prime256v1 -noout -out ~/.config/x4-store/signing.pem
+python3 store/publish.py apps
+python3 store/publish.py firmware 0.3.1 "notes"
+python3 store/serve.py          # localhost:8795; put HTTPS in front of it
+```
+
+Put the matching public key in `firmware/src/pubkey.h` and `ios/X4Companion/XteBundle.swift`.
 
 ## Status and limits
 
@@ -93,3 +118,4 @@ TEAM_ID=YOURTEAMID BUNDLE_ID=com.yourname.x4companion ./scripts/build-ipa.sh
   Literata (SIL OFL 1.1) and Lucide (ISC). Licenses are in `firmware/assets/`.
 - Reader supports `.txt` and `.md` only. EPUB is not implemented.
 - Live status updates need a manual sync. Automatic polling is not implemented.
+- The iPhone app itself does not update over the air.

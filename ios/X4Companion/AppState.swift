@@ -1,22 +1,42 @@
 import Foundation
 import SwiftUI
 
+struct LogEntry: Identifiable {
+    let id = UUID()
+    let text: String
+}
+
 /// Ties the device, your AI backend, and the on-device apps together.
 /// The phone is the brain: the X4 only shows what this app pushes.
+/// Created at launch (see AppDelegate), also for background relaunches.
 @MainActor
 final class AppState: ObservableObject {
+    static let shared = AppState()
+
     let ble = BLEClient()
 
-    @Published private(set) var log: [String] = []
+    @Published private(set) var log: [LogEntry] = []
     @Published private(set) var channels: [Channel] = []
     @Published var selectedChannel: String?
     @Published private(set) var sendProgress: Double?
 
-    private var channelNames: [String: String] = [:]
+    @Published private(set) var storeIndex: StoreIndex?
+    @Published private(set) var storeError: String?
+    @Published private(set) var installed: [InstalledApp] = []
+    @Published private(set) var installingID: String?
+    @Published private(set) var installProgress = 0.0
+    @Published private(set) var wifiState: String?
 
-    init() {
-        ble.onEvent = { [weak self] event in
-            Task { @MainActor in self?.handle(event) }
+    private var channelNames: [String: String] = [:]
+    private var host: PhoneAppHost!
+
+    private init() {
+        host = PhoneAppHost(ble: ble, log: { [weak self] text in self?.note(text) })
+        let events = ble.events
+        Task { [weak self] in
+            for await event in events {
+                self?.handle(event)
+            }
         }
     }
 
@@ -26,7 +46,7 @@ final class AppState: ObservableObject {
 
     func note(_ text: String) {
         let stamp = Date().formatted(date: .omitted, time: .standard)
-        log.insert("\(stamp)  \(text)", at: 0)
+        log.insert(LogEntry(text: "\(stamp)  \(text)"), at: 0)
         if log.count > 80 { log.removeLast() }
     }
 
@@ -34,14 +54,114 @@ final class AppState: ObservableObject {
 
     private func handle(_ event: DeviceEvent) {
         switch event {
-        case .hello(let text):
-            note("Device: \(text)")
+        case .ready:
+            host.flush()
+            Task { await refreshInstalled() }
+        case .hello(let hello):
+            note("Device: \(hello.summary)")
+            let saved = UserDefaults.standard.string(forKey: StoreClient.urlKey) ?? ""
+            if saved.isEmpty && !hello.store.isEmpty {
+                UserDefaults.standard.set(hello.store, forKey: StoreClient.urlKey)
+            }
         case .openItem(let app, let item):
             note("Tapped “\(item)” in \(app)")
             if app == "ai" {
-                Task { await openChannel(id: item) }
+                let activity = BackgroundActivity("x4-channel")
+                Task {
+                    await openChannel(id: item)
+                    activity.end()
+                }
             }
+        case .appOpen(let id, let version, let type):
+            note("Opened \(id) on the device")
+            if type == "phone" {
+                host.open(id: id, version: version.isEmpty ? nil : version)
+            }
+        case .appClose(let id):
+            host.close(id: id)
+        case .appMessage(let id, let json):
+            host.message(id: id, json: json)
+        case .wifiState(let ok, let message):
+            wifiState = (ok ? "" : "Failed: ") + message
+            note("Wi-Fi: \(message)")
         }
+    }
+
+    // MARK: - Store
+
+    func refreshStore() async {
+        do {
+            storeIndex = try await StoreClient.index()
+            storeError = nil
+        } catch {
+            storeError = error.localizedDescription
+        }
+        await refreshInstalled()
+    }
+
+    func refreshInstalled() async {
+        guard ble.isReady else { return }
+        let reply = await ble.request(["t": "apps"])
+        guard reply.ok, let list = reply.object["apps"] as? [[String: Any]] else { return }
+        installed = list.compactMap { entry in
+            guard let id = entry["id"] as? String else { return nil }
+            return InstalledApp(id: id, version: entry["v"] as? String ?? "?",
+                                name: entry["name"] as? String ?? id)
+        }
+    }
+
+    func install(_ app: StoreApp) async {
+        guard installingID == nil else { return }
+        installingID = app.id
+        installProgress = 0
+        let activity = BackgroundActivity("x4-install")
+        defer {
+            installingID = nil
+            activity.end()
+        }
+        do {
+            let data = try await StoreClient.download(app)
+            try await ble.sendFile(name: "\(app.id).xte", data: data, kind: "app") { [weak self] progress in
+                Task { @MainActor in self?.installProgress = progress }
+            }
+            note("Installed \(app.name) \(app.version)")
+        } catch {
+            note("Install of \(app.name) failed: \(error.localizedDescription)")
+        }
+        await refreshInstalled()
+    }
+
+    func uninstall(id: String) async {
+        if await push(["t": "uninstall", "id": id]) { note("Uninstalled \(id)") }
+        await refreshInstalled()
+    }
+
+    func runApp(id: String) async {
+        await push(["t": "run", "id": id])
+    }
+
+    func updateFirmware() async {
+        if await push(["t": "ota"]) { note("Opened the update screen on the X4") }
+    }
+
+    // MARK: - Wi-Fi
+
+    /// `password` nil keeps the one saved on the device. The password is not stored on the phone.
+    func sendWifi(ssid: String, password: String?, store: String) async {
+        var message: [String: Any] = ["t": "wifi"]
+        if !ssid.isEmpty {
+            message["ssid"] = ssid
+            if let password { message["pass"] = password }
+        }
+        if !store.isEmpty { message["store"] = store }
+        guard message.count > 1 else { return }
+        wifiState = nil
+        if await push(message) { note("Sent Wi-Fi settings") }
+    }
+
+    func forgetWifi() async {
+        wifiState = nil
+        if await push(["t": "wifi", "forget": true]) { note("Device forgot its Wi-Fi") }
     }
 
     // MARK: - Pushing to the device
