@@ -19,6 +19,9 @@ bool bleTakeLine(Line& out);
 // Sends one line (with its '\n'), split over notifications. Dropped unless paired.
 void bleSend(const char* text);
 bool bleConnected();    // a paired, authenticated phone is connected
+void blePoll();  // call often: notices a secured link even if the callback was missed
+// Where the link stands, for the Status screen.
+const char* bleStateText();
 uint32_t blePasskey();  // code to show while pairing, 0 otherwise
 void bleForgetBonds();
 bool bleTakeConnect();  // true once after each authenticated connection

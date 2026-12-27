@@ -13,6 +13,12 @@ struct StoreTab: View {
                     }
                 }
                 firmwareSection
+                if !ble.isReady {
+                    Section {
+                        Text("Connect to the X4 on the Device tab to send apps over Bluetooth. No Wi-Fi is needed on the X4.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
                 Section("Apps") {
                     if let apps = state.storeIndex?.apps {
                         ForEach(apps) { app in
@@ -79,7 +85,7 @@ struct StoreTab: View {
             if state.installingID == app.id {
                 ProgressView(value: state.installProgress)
             } else if current?.version != app.version {
-                Button(current == nil ? "Install" : "Update") {
+                Button(current == nil ? "Send to X4" : "Update on X4") {
                     Task { await state.install(app) }
                 }
                 .buttonStyle(.borderedProminent)

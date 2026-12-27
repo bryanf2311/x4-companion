@@ -19,6 +19,8 @@ int gForgot = 0;
 companion::NetConfig gNet{"", "", "https://store.test"};
 namespace companion {
 uint32_t blePasskey() { return gPasskey; }
+void blePoll() {}
+const char* bleStateText() { return "secured"; }
 void bleForgetBonds() { gForgot++; }
 NetConfig netLoad() { return gNet; }
 void netSave(const NetConfig& c) { gNet = c; }
@@ -432,17 +434,36 @@ int main(int, char** argv) {
   check(gNet.store == "https://store.test", "restored");
   step("Settings shows it", View::Settings, [] { press(0); });
   shot("27-settings");
-  step("forget asks first", View::Settings, [] { tap(200, rowY(4, kS)); });
-  step("then forgets", View::Settings, [] { tap(200, rowY(4, kS)); });
+  check(timeoutMinutes == 5, "screen timeout defaults to 5 minutes");
+  step("tap changes the timeout", View::Settings, [] { tap(200, rowY(3, kS)); });
+  check(timeoutMinutes == 10, "next choice is 10 minutes");
+  for (int i = 0; i < 5; ++i) tap(200, rowY(3, kS));
+  run(100);
+  check(timeoutMinutes == 5, "choices cycle through Never back to 5");
+  step("forget asks first", View::Settings, [] { tap(200, rowY(5, kS)); });
+  step("then forgets", View::Settings, [] { tap(200, rowY(5, kS)); });
   check(gForgot == 1, "bonds cleared once");
   gNet.ssid = "HomeNet"; gNet.pass = companion::gAirPass;
-  step("update screen offers the new version", View::Update, [] { tap(200, rowY(3, kS)); });
+  step("update screen offers the new version", View::Update, [] { tap(200, rowY(4, kS)); });
   check(!strcmp(offered.version, "9.0.0"), "9.0.0 offered");
   shot("22-update");
   check(exitOf([] { tap(200, rowY(0, kS)); run(300); }) == "restart", "update installs and restarts");
   check(gMarkedValid == 1, "running firmware was marked good first");
   busyTitle = nullptr; setView(View::Launcher); redraw(); run(100);
 
+  timeoutMinutes = 1;
+  lastActivityMs = millis() - 59000;
+  check(exitOf([] { run(400); }) == "none", "stays awake before the timeout");
+  lastActivityMs = millis() - 61000;
+  check(exitOf([] { run(400); }) == "sleep", "sleeps after the timeout, keeping power latched");
+  xSemaphoreGive(i2cLock);  // a real sleep never returns, so hand the touch panel back
+  shot("28-asleep");
+  idleAsleep = false;
+  timeoutMinutes = 0;
+  lastActivityMs = millis() - 3600000;
+  setView(View::Launcher); redraw();
+  check(exitOf([] { run(400); }) == "none", "Never means never");
+  timeoutMinutes = 5; lastActivityMs = millis();
   check(exitOf([] { press(3, 900); run(100); press(3); run(200); }) == "restart", "menu: Restart restarts");
   check(exitOf([] { tap(200, rowY(1, kS)); run(200); }) == "off", "menu: Power off releases the power latch");
   shot("13-off");

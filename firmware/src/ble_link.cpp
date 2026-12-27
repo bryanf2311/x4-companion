@@ -28,6 +28,19 @@ volatile int lastReason = 0;
 volatile uint16_t connHandle = BLE_HS_CONN_HANDLE_NONE;
 volatile uint16_t mtu = 23;
 volatile uint32_t passkey = 0;
+const char* volatile state = "advertising";
+
+// The link is paired and encrypted: the phone may now be talked to.
+void markConnected(NimBLEConnInfo& info) {
+  passkey = 0;
+  connHandle = info.getConnHandle();
+  mtu = info.getMTU();
+  state = "secured";
+  if (connected) return;
+  connected = true;
+  connectFlag = true;
+  Serial.println("BLE secured");
+}
 
 // Only touched from the NimBLE callback task.
 char acc[kMaxLine];
@@ -63,7 +76,9 @@ void onBytes(const uint8_t* p, size_t n) {
 }
 
 class RxCallbacks : public NimBLECharacteristicCallbacks {
-  void onWrite(NimBLECharacteristic* c, NimBLEConnInfo& /*info*/) override {
+  void onWrite(NimBLECharacteristic* c, NimBLEConnInfo& info) override {
+    // RX only accepts writes on an encrypted, authenticated link, so a write proves it.
+    if (!connected) markConnected(info);
     NimBLEAttValue value = c->getValue();
     onBytes(value.data(), value.size());
   }
@@ -73,11 +88,13 @@ class ServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* server, NimBLEConnInfo& info) override {
     connHandle = info.getConnHandle();
     mtu = 23;
-    Serial.println("BLE link up, securing");
+    state = "linked, not secured";
+    Serial.println("BLE link up");
     // Longer supervision timeout (4 s) and a relaxed 30-50 ms interval so brief
     // radio stalls don't drop the link. iOS may renegotiate.
     server->updateConnParams(info.getConnHandle(), 24, 40, 0, 400);
-    NimBLEDevice::startSecurity(info.getConnHandle());  // pairs, or resumes a bond
+    // The phone starts pairing itself when its first write is refused (Apple's
+    // guidance). Asking from this side as well can make the two collide.
   }
   void onMTUChange(uint16_t value, NimBLEConnInfo& /*info*/) override { mtu = value; }
   uint32_t onPassKeyDisplay() override {
@@ -87,21 +104,20 @@ class ServerCallbacks : public NimBLEServerCallbacks {
   void onAuthenticationComplete(NimBLEConnInfo& info) override {
     passkey = 0;
     if (info.isEncrypted() && info.isAuthenticated()) {
-      mtu = info.getMTU();
-      connected = true;
-      connectFlag = true;
-      Serial.println("BLE paired");
+      markConnected(info);
     } else {
+      state = info.isEncrypted() ? "failed: no code used" : "failed: not encrypted";
       Serial.println("BLE pairing failed");
       NimBLEDevice::getServer()->disconnect(info.getConnHandle());
     }
   }
   void onDisconnect(NimBLEServer* /*server*/, NimBLEConnInfo& /*info*/, int reason) override {
-    if (connected) disconnectFlag = true;
+    disconnectFlag = true;  // also for links that never got secured
     connected = false;
     passkey = 0;
     connHandle = BLE_HS_CONN_HANDLE_NONE;
     lastReason = reason;
+    if (strncmp(state, "failed", 6)) state = "advertising";
     accLen = 0;
     overflow = false;
     Serial.printf("BLE disconnected, reason 0x%02x\n", reason);
@@ -121,6 +137,10 @@ bool bleStart(const char* deviceName) {
   // Bonding, man-in-the-middle protection, LE Secure Connections. The X4 shows the code.
   NimBLEDevice::setSecurityAuth(true, true, true);
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
+  // Exchange identity keys too: an iPhone changes its address, and without its
+  // identity key the X4 cannot recognise a phone it has already paired.
+  NimBLEDevice::setSecurityInitKey(BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID);
+  NimBLEDevice::setSecurityRespKey(BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID);
 
   NimBLEServer* server = NimBLEDevice::createServer();
   server->setCallbacks(new ServerCallbacks());
@@ -170,6 +190,14 @@ void bleSend(const char* text) {
 bool bleConnected() { return connected; }
 
 uint32_t blePasskey() { return passkey; }
+
+const char* bleStateText() { return state; }
+
+void blePoll() {
+  if (connected || connHandle == BLE_HS_CONN_HANDLE_NONE) return;
+  NimBLEConnInfo info = NimBLEDevice::getServer()->getPeerInfoByHandle(connHandle);
+  if (info.isEncrypted() && info.isAuthenticated()) markConnected(info);
+}
 
 void bleForgetBonds() {
   NimBLEDevice::deleteAllBonds();

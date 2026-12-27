@@ -1,4 +1,4 @@
-# X4 Companion (v0.3.3)
+# X4 Companion (v0.3.4)
 
 An open companion OS for the Xteink X4 Pro (e-ink). The iPhone is the brain:
 it pushes apps, AI channel status and books to the X4 over Bluetooth Low Energy.
@@ -13,6 +13,8 @@ apps/       apps for the X4 (each folder becomes a signed .xte bundle)
 store/      publish tool and read-only server for the Store and firmware updates
 PROTOCOL.md BLE message format
 APPS.md     app bundles, app APIs, Store and update formats
+docs/       how to make an app
+tools/      new_app.py and preview.py (try an app without an X4)
 BACKEND.md  contract for your own AI backend
 ```
 
@@ -95,6 +97,8 @@ TEAM_ID=YOURTEAMID BUNDLE_ID=com.yourname.x4companion ./scripts/build-ipa.sh
    The Store address can be changed under Settings, Store address.
 4. Open **Store** on the X4 or in the app and install Hello World.
 5. Do not swipe the iPhone app away: iOS then stops reconnecting until you open it again.
+
+Settings, Screen timeout puts the X4 to sleep when idle (default 5 minutes).
 
 A sleeping X4 cannot be reached. It reconnects after you wake it. Reflashing over USB
 erases the pairing and Wi-Fi settings.

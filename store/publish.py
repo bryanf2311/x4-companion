@@ -47,6 +47,37 @@ def read_index():
         return {"apps": []}
 
 
+def check(folder):
+    """The rules the X4 and the store rely on. Exits with the reason if one is broken."""
+    def bad(why):
+        sys.exit(f"{folder.name}: {why}")
+
+    try:
+        m = json.loads((folder / "manifest.json").read_text())
+    except (OSError, ValueError) as e:
+        bad(f"manifest.json: {e}")
+    if not re.fullmatch(r"[a-z0-9-]{1,23}", str(m.get("id", ""))) or m["id"] != folder.name:
+        bad("id must be 1-23 of a-z 0-9 - and match the folder name")
+    for key in ("name", "version", "description"):
+        if not isinstance(m.get(key), str) or not m[key]:
+            bad(f"manifest needs {key}")
+    if len(m["name"].encode()) > 39 or len(m["version"].encode()) > 11:
+        bad("name is limited to 39 bytes and version to 11")
+    if not re.fullmatch(r"[0-9A-Za-z._-]+", m["version"]):
+        bad("version may only use letters, digits, . _ -")
+    if m.get("type") not in ("device", "phone") or m.get("api") != 1:
+        bad('type must be "device" or "phone", and api must be 1')
+    if set(m.get("permissions", [])) - {"storage", "phone", "net"}:
+        bad("permissions are storage, phone and net")
+    if len((folder / "manifest.json").read_bytes()) > 1024:
+        bad("manifest.json is larger than 1 KB")
+    needed = ["main.lua", "icon.bin"] + (["phone.js"] if m["type"] == "phone" else [])
+    for name in needed:
+        if not (folder / name).is_file():
+            bad(f"{name} is missing")
+    return m
+
+
 def bundle(folder):
     names = sorted(str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file())
     names = [n for n in names if ENTRY.match(n) and len(n) <= 40]
@@ -69,7 +100,7 @@ def publish_apps():
     for folder in sorted((ROOT / "apps").iterdir()):
         if not (folder / "manifest.json").is_file():
             continue
-        m = json.loads((folder / "manifest.json").read_text())
+        m = check(folder)
         data = bundle(folder)
         url = f"apps/{m['id']}-{m['version']}.xte"
         write(OUT / url, data)

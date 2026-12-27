@@ -92,6 +92,8 @@ final class BLEClient: NSObject, ObservableObject {
     /// Set when pairing fails, so that we do not loop. Cleared by Connect.
     private var paused = false
     private var pingAcked = false
+    /// The X4 has answered on this link, so it also knows the phone is there.
+    private var heardDevice = false
     private var pairAttempts = 0
     private var pairDrops = 0
     private var linkGeneration = 0
@@ -286,6 +288,7 @@ final class BLEClient: NSObject, ObservableObject {
         rxChar = nil
         txChar = nil
         pingAcked = false
+        heardDevice = false
         outbox.removeAll()
         inbox.removeAll()
         status = reason
@@ -342,14 +345,29 @@ final class BLEClient: NSObject, ObservableObject {
         problem = nil
         isReady = true
         isPaired = true
-        status = "Connected to \(Self.deviceName)"
+        status = "Paired, waiting for the X4…"
         UserDefaults.standard.set(p.identifier.uuidString, forKey: Self.peripheralKey)
         // The first ping's hello may have gone out before we were subscribed.
+        awaitHello(attempt: 1, generation: linkGeneration)
+        eventSink.yield(.ready)
+    }
+
+    /// Pings until the X4 answers. "Paired" alone does not mean the X4 sees us.
+    private func awaitHello(attempt: Int, generation: Int) {
+        guard generation == linkGeneration, isReady, !heardDevice else { return }
+        if attempt > 5 {
+            problem = "Paired, but the X4 is not answering. On the X4 open Settings > Status and check the Bluetooth line."
+            if let p = peripheral { central.cancelPeripheralConnection(p) }
+            return
+        }
         if let line = Self.encode(["t": "ping"]) {
             outbox.append(line)
             pump()
         }
-        eventSink.yield(.ready)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            self?.awaitHello(attempt: attempt + 1, generation: generation)
+        }
     }
 
     // MARK: - Data
@@ -421,6 +439,9 @@ final class BLEClient: NSObject, ObservableObject {
                                     store: object["store"] as? String ?? "",
                                     apps: object["apps"] as? Int ?? 0)
             hello = value
+            heardDevice = true
+            problem = nil
+            status = "Connected to \(Self.deviceName)"
             eventSink.yield(.hello(value))
         case "event":
             if let app = object["app"] as? String, let item = object["item"] as? String {

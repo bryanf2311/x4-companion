@@ -32,6 +32,7 @@
 #include <mbedtls/base64.h>
 #include <XteinkDetect.h>
 #include <FrontlightManager.h>
+#include <Preferences.h>
 #include <driver/gpio.h>
 #include <esp_ota_ops.h>
 #include <esp_system.h>
@@ -76,7 +77,7 @@ using freeink::ui::TextStyle;
 namespace {
 
 #ifndef COMPANION_VERSION
-#define COMPANION_VERSION "0.3.3"
+#define COMPANION_VERSION "0.3.4"
 #endif
 
 enum : ActionId { ActionSelect = 1 };
@@ -199,6 +200,12 @@ char busyText[96] = {};
 uint32_t shownPasskey = 0;
 bool forgetArmed = false;
 bool markedValid = false;
+extern bool idleAsleep;
+
+// Screen timeout: the X4 sleeps after this long with nothing happening.
+constexpr int kTimeouts[] = {1, 2, 5, 10, 30, 0};  // minutes; 0 = never
+int timeoutMinutes = 5;
+uint32_t lastActivityMs = 0;
 
 // Wi-Fi setup and text entry.
 constexpr int kMaxNetworks = 20;
@@ -672,7 +679,7 @@ int currentListCount() {
   switch (view) {
     case View::Launcher: return launcherCount();
     case View::Store: return catalogCount;
-    case View::Settings: return 5;
+    case View::Settings: return 6;
     case View::Wifi: return static_cast<int>(networks.size()) + 1 + (wifiSaved.empty() ? 0 : 1);
     case View::Update: return offered.version[0] ? 2 : 0;
     case View::Books: return bookCount;
@@ -978,6 +985,21 @@ void submitKeyboard() {
   copyStr(updateNote, "Store address saved", sizeof updateNote);
   setView(View::Settings);
   sel = 2;
+}
+
+void cycleTimeout() {
+  constexpr int n = sizeof kTimeouts / sizeof kTimeouts[0];
+  int next = 0;
+  for (int i = 0; i < n; ++i) {
+    if (kTimeouts[i] == timeoutMinutes) next = (i + 1) % n;
+  }
+  timeoutMinutes = kTimeouts[next];
+  Preferences p;
+  if (p.begin("x4", false)) {
+    p.putInt("timeout", timeoutMinutes);
+    p.end();
+  }
+  redraw();
 }
 
 void openEntry(const Entry& e) {
@@ -1300,7 +1322,7 @@ void renderAppStatus(UiApp::ScreenType& screen) {
 }
 
 void renderSysStatus(UiApp::ScreenType& screen) {
-  Row rows[10];
+  Row rows[12];
   int n = 0;
   const auto add = [&](const char* key, const char* value) {
     copyStr(rows[n].key, key, kKeyLen);
@@ -1313,6 +1335,7 @@ void renderSysStatus(UiApp::ScreenType& screen) {
   else copyStr(v, "unknown", sizeof v);
   add("Battery", v);
   add("Phone", bleConnected() ? "connected" : "not connected");
+  add("Bluetooth", bleStateText());
   add("Last disconnect", lastDisconnect);
   const NetConfig net = netLoad();
   add("Wi-Fi", net.ssid.empty() ? "not set" : net.ssid.c_str());
@@ -1388,14 +1411,18 @@ void renderSettings(UiApp::ScreenType& screen) {
   const size_t scheme = net.store.find("://");
   copyDisplay(store, net.store.empty() ? "not set" : net.store.c_str() + (scheme == std::string::npos ? 0 : scheme + 3),
               sizeof store);
-  const Card cards[5] = {
+  static char timeout[48];
+  if (timeoutMinutes) snprintf(timeout, sizeof timeout, "sleep after %d minute%s", timeoutMinutes, timeoutMinutes == 1 ? "" : "s");
+  else copyStr(timeout, "never sleep", sizeof timeout);
+  const Card cards[6] = {
       {"Status", "firmware " COMPANION_VERSION ", battery, buttons", kIconActivity},
       {"Wi-Fi", wifi, kIconGauge},
       {"Store address", store, kIconList},
+      {"Screen timeout", timeout, kIconPower},
       {"Firmware update", "check the store", kIconRotateCcw},
       {"Forget paired phone", forgetArmed ? "Select again to confirm" : "pair a different phone", kIconX},
   };
-  drawCards(screen, 5, kHeaderHeight + 16, [&](int i) { return cards[i]; });
+  drawCards(screen, 6, kHeaderHeight + 16, [&](int i) { return cards[i]; });
   if (updateNote[0]) {
     text(screen, rect(kMargin, screenHeight() - 90, screenWidth() - 2 * kMargin, 56), updateNote, FontSmall,
          TextAlign::Center, Color::Black, 2);
@@ -1493,7 +1520,8 @@ void screenFn(UiApp::ScreenType& screen, void*) {
     case View::PowerMenu: renderPowerMenu(screen); break;
     case View::Light: renderLight(screen); break;
     case View::Off:
-      drawNotice(screen, kIconPower, "Powered off", "Press the power button to start.");
+      if (idleAsleep) drawNotice(screen, kIconPower, "Asleep", "Press the power button to wake.");
+      else drawNotice(screen, kIconPower, "Powered off", "Press the power button to start.");
       break;
   }
 }
@@ -1563,6 +1591,16 @@ void holdLatchForSleep() {
   enterSleep(/*keepLatch=*/false);
 }
 
+bool idleAsleep = false;
+
+[[noreturn]] void idleSleep() {
+  idleAsleep = true;
+  if (appOpen) leaveApp();  // lets the app save and tells the phone
+  setView(View::Off);
+  drawIfDirty();
+  enterSleep(/*keepLatch=*/true);
+}
+
 void openPowerMenu() {
   if (view == View::PowerMenu) return;
   menuReturnView = view;
@@ -1601,7 +1639,7 @@ void activate(int i) {
     case View::Store: installFromStore(i); break;
     case View::Wifi: chooseNetwork(i); break;
     case View::Settings:
-      if (i != 4) forgetArmed = false;
+      if (i != 5) forgetArmed = false;
       updateNote[0] = '\0';
       if (i == 0) {
         refreshBattery();
@@ -1612,6 +1650,8 @@ void activate(int i) {
       } else if (i == 2) {
         editStore();
       } else if (i == 3) {
+        cycleTimeout();
+      } else if (i == 4) {
         openUpdate();
       } else if (!forgetArmed) {
         forgetArmed = true;
@@ -1690,6 +1730,7 @@ void handleTap(float nx, float ny) {
 }
 
 void handleInput(const InputEvent& ev) {
+  lastActivityMs = millis();
   if (shownPasskey) return;  // the pairing code is up
   // Made while another screen was still showing, so not meant for this one.
   const bool stale = viewChanged || static_cast<int32_t>(ev.at - viewShownAt) < 0;
@@ -1737,6 +1778,7 @@ void appsChanged(const char* removed) {
 void handleIncoming() {
   static Line line;
   while (bleTakeLine(line)) {
+    lastActivityMs = millis();  // a transfer or a live app keeps the X4 awake
     Result r;
     handleLine(line, r);
     if (r.hasMsg) {
@@ -1800,6 +1842,14 @@ void setup() {
     refreshInstalled();
   }
   refreshBattery();
+  {
+    Preferences p;
+    if (p.begin("x4", true)) {
+      timeoutMinutes = p.getInt("timeout", timeoutMinutes);
+      p.end();
+    }
+  }
+  lastActivityMs = millis();
 
   static freeink::ui::DisplayTarget target(display.getFrameBuffer(), display.getDisplayWidth(),
                                            display.getDisplayHeight(), display.getDisplayWidthBytes());
@@ -1824,6 +1874,7 @@ void setup() {
 }
 
 void loop() {
+  blePoll();
   if (bleTakeConnect()) {
     sendHello();
     linkChanged();
@@ -1858,5 +1909,7 @@ void loop() {
   while (xQueueReceive(inputQueue, &ev, 0) == pdTRUE) handleInput(ev);
 
   drawIfDirty();
+  if (blePasskey()) lastActivityMs = millis();  // someone is pairing
+  if (timeoutMinutes && millis() - lastActivityMs > static_cast<uint32_t>(timeoutMinutes) * 60000u) idleSleep();
   delay(10);
 }
