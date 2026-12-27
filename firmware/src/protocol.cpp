@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "text.h"
+
 namespace companion {
 
 AppStore gApps;
@@ -78,7 +80,7 @@ void handleApp(JsonDocument& doc, Result& r) {
   if (!*title) title = id;
 
   AppSlot* a = gApps.acquire(id);
-  copyStr(a->title, title, kTitleLen);
+  copyDisplay(a->title, title, kTitleLen);
   a->kind = kind;
 
   if (kind == Kind::Text) {
@@ -91,16 +93,16 @@ void handleApp(JsonDocument& doc, Result& r) {
       Item& x = a->items[a->itemCount++];
       copyStr(x.id, it["id"] | "", kIdLen);
       sanitizeId(x.id);
-      copyStr(x.label, it["label"] | "", kLabelLen);
-      copyStr(x.sub, it["sub"] | "", kSubLen);
+      copyDisplay(x.label, it["label"] | "", kLabelLen);
+      copyDisplay(x.sub, it["sub"] | "", kSubLen);
     }
   } else {
     JsonArray rows = doc["rows"];
     for (JsonObject rw : rows) {
       if (a->rowCount >= kMaxRows) break;
       Row& x = a->rows[a->rowCount++];
-      copyStr(x.key, rw["k"] | "", kKeyLen);
-      copyStr(x.value, rw["v"] | "", kValLen);
+      copyDisplay(x.key, rw["k"] | "", kKeyLen);
+      copyDisplay(x.value, rw["v"] | "", kValLen);
     }
   }
 
@@ -174,6 +176,7 @@ void handleFile(JsonDocument& doc, Result& r) {
       SdMan.remove(xferPath);
       return setErr(r, "size mismatch, file removed");
     }
+    r.filesChanged = true;
     snprintf(r.reply, sizeof r.reply, "{\"ok\":true,\"bytes\":%lu}\n", static_cast<unsigned long>(xferGot));
     return;
   }

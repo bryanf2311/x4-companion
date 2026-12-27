@@ -23,7 +23,7 @@ Every request except `ping` and `open` gets exactly one reply, in the order sent
 `{"t":"ping"}`. The device answers with a `hello` event (below), not a reply line.
 
 ### `app`: push or replace an app
-Apps are stored on the device, newest first, up to 8 apps. Pushing an existing `id` replaces it.
+Apps are stored on the device, newest first, up to 6 apps. Pushing an existing `id` replaces it.
 
 List app (rows the user can tap):
 ```json
@@ -77,9 +77,9 @@ When you tap a list row on the X4: `{"t":"event","app":"ai","item":"work"}`.
 
 ## Device behavior
 
-- Buttons: Left and Right move the selection or turn pages. Left on a page's left half goes back a page. Tapping a row opens it.
-- Back: the home pad or a swipe right goes back one level.
-- Power: a click sleeps (the power button wakes it). Hold 1.5 s or more, then release, to power off. On USB power the device stays on and sleeps instead.
+- Left and Right move the selection, turn pages, or change the light. Tapping a row opens it. In a book, tap the left half for the previous page and the right half for the next.
+- Home pad: goes to the launcher. A swipe right or a tap on the header arrow goes back one level.
+- Power: a click sleeps (the power button wakes it). Hold for 0.7 s for a menu with Restart, Power off and Cancel. On USB power, Power off sleeps instead.
 - Reading progress is saved per book on the SD card.
 - Books and apps stay usable when the phone is not connected.
 - The Status screen shows the boot reset reason, the last BLE disconnect reason, battery, SD, and book count.

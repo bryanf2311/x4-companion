@@ -11,6 +11,7 @@ struct Result {
   char changedId[kIdLen] = {}; // which app changed or was removed
   bool hasOpen = false;        // phone asked to open an app
   char openId[kIdLen] = {};
+  bool filesChanged = false;   // a book was received
   bool wantHello = false;      // phone asked for device info
 };
 
