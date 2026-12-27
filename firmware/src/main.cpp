@@ -138,7 +138,7 @@ const char* handleLine(const Line& line) {
 
 void setup() {
   Serial.begin(115200);
-  applyXteinkDisplayController();  // SSD1677 / UC8179 / UC8279 detected at boot
+  freeink::applyXteinkDisplayController();  // SSD1677 / UC8179 / UC8279 detected at boot
   display.begin();
   buttons.begin();
 
