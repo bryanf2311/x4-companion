@@ -28,6 +28,10 @@ enum DeviceEvent {
     /// `json` is the message's `data` value, serialized.
     case appMessage(id: String, json: String)
     case wifiState(ok: Bool, message: String)
+    case netRequest(id: Int, url: String, max: Int)
+    case netAck(id: Int, seq: Int)
+    case netCancel(id: Int)
+    case disconnected
 }
 
 /// The device's reply to one request (one JSON line).
@@ -62,7 +66,7 @@ final class BLEClient: NSObject, ObservableObject {
     private static let restoreID = "x4-central"
     private static let peripheralKey = "x4.peripheralID"
     private static let autoKey = "x4.autoReconnect"
-    private static let pairingHelp = "Pairing failed. Open iPhone Settings > Bluetooth > X4 Companion > Forget This Device, then tap Connect and enter the 6-digit code shown on the X4. (Reflashing the X4 erases its bonds.)"
+    private static let pairingHelp = "The connection failed. Open iPhone Settings > Bluetooth > X4 Companion > Forget This Device, then tap Connect."
 
     private enum Stage { case idle, connecting, discovering, pairing, ready }
 
@@ -95,7 +99,6 @@ final class BLEClient: NSObject, ObservableObject {
     /// The X4 has answered on this link, so it also knows the phone is there.
     private var heardDevice = false
     private var pairAttempts = 0
-    private var pairDrops = 0
     private var linkGeneration = 0
 
     private var queue: [Pending] = []
@@ -124,7 +127,6 @@ final class BLEClient: NSObject, ObservableObject {
         setAutoReconnect(true)
         paused = false
         problem = nil
-        pairDrops = 0
         scanRequested = true
         if isReady { return }
         // Drop a half-set-up link so that it starts over.
@@ -164,6 +166,13 @@ final class BLEClient: NSObject, ObservableObject {
         return await withCheckedContinuation { (continuation: CheckedContinuation<Reply, Never>) in
             enqueue(line) { continuation.resume(returning: $0) }
         }
+    }
+
+    /// Sends a line that gets no reply (the phone relay).
+    func sendLine(_ line: Data) {
+        guard isReady else { return }
+        outbox.append(line)
+        pump()
     }
 
     /// Queues one newline-terminated line that expects a reply. Lines go out in call order.
@@ -283,6 +292,7 @@ final class BLEClient: NSObject, ObservableObject {
 
     private func resetLink(reason: String) {
         linkGeneration += 1
+        eventSink.yield(.disconnected)
         stage = .idle
         isReady = false
         rxChar = nil
@@ -305,7 +315,7 @@ final class BLEClient: NSObject, ObservableObject {
     // MARK: - Pairing
 
     private func writePing() {
-        guard let p = peripheral, let rx = rxChar, let line = Self.encode(["t": "ping"]) else { return }
+        guard let p = peripheral, let rx = rxChar, let line = Self.encode(["t": "ping", "relay": true]) else { return }
         p.writeValue(line, for: rx, type: .withResponse)
     }
 
@@ -322,7 +332,7 @@ final class BLEClient: NSObject, ObservableObject {
             pauseForPairing()
             return
         }
-        status = "Pairing: enter the code shown on the X4"
+        status = "Connecting…"
         let generation = linkGeneration
         let attempt = pairAttempts
         Task { @MainActor [weak self] in
@@ -340,12 +350,11 @@ final class BLEClient: NSObject, ObservableObject {
     private func finishIfReady() {
         guard stage == .pairing, pingAcked, let p = peripheral, let tx = txChar, tx.isNotifying else { return }
         stage = .ready
-        pairDrops = 0
         scanRequested = false
         problem = nil
         isReady = true
         isPaired = true
-        status = "Paired, waiting for the X4…"
+        status = "Waiting for the X4 to answer…"
         UserDefaults.standard.set(p.identifier.uuidString, forKey: Self.peripheralKey)
         // The first ping's hello may have gone out before we were subscribed.
         awaitHello(attempt: 1, generation: linkGeneration)
@@ -356,11 +365,11 @@ final class BLEClient: NSObject, ObservableObject {
     private func awaitHello(attempt: Int, generation: Int) {
         guard generation == linkGeneration, isReady, !heardDevice else { return }
         if attempt > 5 {
-            problem = "Paired, but the X4 is not answering. On the X4 open Settings > Status and check the Bluetooth line."
+            problem = "The X4 is not answering. On the X4 open Settings > Status and check the Bluetooth line."
             if let p = peripheral { central.cancelPeripheralConnection(p) }
             return
         }
-        if let line = Self.encode(["t": "ping"]) {
+        if let line = Self.encode(["t": "ping", "relay": true]) {
             outbox.append(line)
             pump()
         }
@@ -459,6 +468,14 @@ final class BLEClient: NSObject, ObservableObject {
                let json = String(data: data, encoding: .utf8) {
                 eventSink.yield(.appMessage(id: id, json: json))
             }
+        case "net":
+            eventSink.yield(.netRequest(id: object["id"] as? Int ?? 0,
+                                        url: object["url"] as? String ?? "",
+                                        max: object["max"] as? Int ?? 0))
+        case "netack":
+            eventSink.yield(.netAck(id: object["id"] as? Int ?? 0, seq: object["seq"] as? Int ?? 0))
+        case "netcancel":
+            eventSink.yield(.netCancel(id: object["id"] as? Int ?? 0))
         case "wifistate":
             eventSink.yield(.wifiState(ok: object["ok"] as? Bool ?? false,
                                        message: object["msg"] as? String ?? ""))
@@ -552,15 +569,6 @@ extension BLEClient: CBCentralManagerDelegate {
             pauseForPairing()
             return
         }
-        // The X4 hangs up when pairing fails, which can happen before discovery ends.
-        if (stage == .pairing && error != nil)
-            || (stage == .discovering && (error as? CBError)?.code == .peripheralDisconnected) {
-            pairDrops += 1
-            if pairDrops >= 3 {
-                pauseForPairing()
-                return
-            }
-        }
         resetLink(reason: "Disconnected\(error.map { " (\($0.localizedDescription))" } ?? "")")
         if shouldConnect && central.state == .poweredOn {
             // Stays pending until the X4 wakes, also while the app is suspended.
@@ -604,7 +612,7 @@ extension BLEClient: CBPeripheralDelegate {
         stage = .pairing
         pingAcked = false
         pairAttempts = 0
-        status = "Securing the link…"
+        status = "Connecting…"
         peripheral.setNotifyValue(true, for: tx)
         writePing()
     }

@@ -1,4 +1,4 @@
-# X4 Companion (v0.3.4)
+# X4 Companion (v0.3.5)
 
 An open companion OS for the Xteink X4 Pro (e-ink). The iPhone is the brain:
 it pushes apps, AI channel status and books to the X4 over Bluetooth Low Energy.
@@ -26,8 +26,11 @@ BACKEND.md  contract for your own AI backend
 - **Store:** install and update apps over Wi-Fi on the X4, or from the iPhone app.
 - **Firmware updates:** Settings, Firmware update. Images are signature-checked, and a
   new image that crashes early is rolled back.
-- **Paired Bluetooth:** the X4 shows a 6-digit code the first time. The iPhone app
-  reconnects on its own when the X4 wakes.
+- **Internet through the iPhone:** with no Wi-Fi in range, the Store, updates and apps
+  fetch through the phone over Bluetooth. Slower; the app must not be swiped away.
+- **Delete an app:** press and hold it on the home screen.
+- **Bluetooth has no pairing.** Anyone in range who connects first can send content to
+  the X4. Apps and firmware still have to be signed.
 - **AI channels:** the phone syncs your backend's channels as a list app. Tap a
   channel on the X4 and the phone loads its recent messages. Send replies from the phone.
 - **Custom apps:** list, text, or status apps defined as JSON in the iPhone app.
@@ -91,8 +94,8 @@ TEAM_ID=YOURTEAMID BUNDLE_ID=com.yourname.x4companion ./scripts/build-ipa.sh
 ## 3. Use it
 
 1. Power the X4 Pro. It advertises as `X4 Companion`.
-2. In the iPhone app, connect. Type the 6-digit code from the X4 screen. If iOS has an
-   old entry, first choose Forget This Device in Settings, Bluetooth.
+2. In the iPhone app, tap Connect. There is no code. If iOS has an old pairing, first
+   choose Forget This Device in Settings, Bluetooth.
 3. On the X4: Settings, Wi-Fi. Pick your network (2.4 GHz) and type the password.
    The Store address can be changed under Settings, Store address.
 4. Open **Store** on the X4 or in the app and install Hello World.
@@ -101,7 +104,7 @@ TEAM_ID=YOURTEAMID BUNDLE_ID=com.yourname.x4companion ./scripts/build-ipa.sh
 Settings, Screen timeout puts the X4 to sleep when idle (default 5 minutes).
 
 A sleeping X4 cannot be reached. It reconnects after you wake it. Reflashing over USB
-erases the pairing and Wi-Fi settings.
+erases the Wi-Fi settings.
 
 ## Run your own Store
 

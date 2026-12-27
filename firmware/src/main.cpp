@@ -57,6 +57,7 @@
 #include "net.h"
 #include "pager.h"
 #include "protocol.h"
+#include "relay.h"
 #include "text.h"
 
 SET_LOOP_TASK_STACK_SIZE(24 * 1024);
@@ -77,14 +78,14 @@ using freeink::ui::TextStyle;
 namespace {
 
 #ifndef COMPANION_VERSION
-#define COMPANION_VERSION "0.3.4"
+#define COMPANION_VERSION "0.3.5"
 #endif
 
 enum : ActionId { ActionSelect = 1 };
 
 
 
-enum class View : uint8_t { Launcher, Books, Book, AppList, AppText, AppStatus, SysStatus, PowerMenu, Light, Off, Store, Settings, App, Update, Wifi, Keyboard };
+enum class View : uint8_t { Launcher, Books, Book, AppList, AppText, AppStatus, SysStatus, PowerMenu, Light, Off, Store, Settings, App, Update, Wifi, Keyboard, DeleteApp };
 
 constexpr int kMaxBooks = 24;
 constexpr int kBookLen = 48;
@@ -197,8 +198,6 @@ Firmware offered{};
 char updateNote[96] = {};
 const char* busyTitle = nullptr;
 char busyText[96] = {};
-uint32_t shownPasskey = 0;
-bool forgetArmed = false;
 bool markedValid = false;
 extern bool idleAsleep;
 
@@ -206,6 +205,11 @@ extern bool idleAsleep;
 constexpr int kTimeouts[] = {1, 2, 5, 10, 30, 0};  // minutes; 0 = never
 int timeoutMinutes = 5;
 uint32_t lastActivityMs = 0;
+
+// The installed app a long press asked to delete.
+char deleteId[24] = {};
+char deleteName[40] = {};
+constexpr uint32_t kLongPressMs = 700;
 
 // Wi-Fi setup and text entry.
 constexpr int kMaxNetworks = 20;
@@ -219,7 +223,7 @@ bool tooShort = false;
 
 // ---------- input events ----------
 
-enum class Input : uint8_t { Left, Right, PowerClick, PowerHold, Home, Tap, SwipeRight };
+enum class Input : uint8_t { Left, Right, PowerClick, PowerHold, Home, Tap, SwipeRight, LongPress };
 
 struct InputEvent {
   Input type;
@@ -291,6 +295,7 @@ void keyTask(void*) {
 void touchTask(void*) {
   bool tracking = false;
   float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+  uint32_t downAt = 0;
   for (;;) {
     xSemaphoreTake(i2cLock, portMAX_DELAY);
     buttons.update();
@@ -302,12 +307,21 @@ void touchTask(void*) {
     }
     if (buttons.wasTouchPressedAt(x, y)) {
       tracking = true;
+      downAt = millis();
       x0 = x1 = x;
       y0 = y1 = y;
     }
     if (tracking && buttons.isTouchHeldAt(x, y)) {
       x1 = x;
       y1 = y;
+    }
+    if (tracking && millis() - downAt >= kLongPressMs && buttons.isTouchHeldAt(x, y)) {
+      const auto a = freeink::ui::touchToLogical(app->device(), x0, y0);
+      const auto b = freeink::ui::touchToLogical(app->device(), x, y);
+      if (abs(b.x - a.x) < 25 && abs(b.y - a.y) < 25) {
+        tracking = false;  // so that letting go is not also a tap
+        postInput(Input::LongPress, x0, y0);
+      }
     }
     if (tracking && buttons.wasTouchReleased()) {
       tracking = false;
@@ -679,7 +693,8 @@ int currentListCount() {
   switch (view) {
     case View::Launcher: return launcherCount();
     case View::Store: return catalogCount;
-    case View::Settings: return 6;
+    case View::Settings: return 5;
+    case View::DeleteApp: return 2;
     case View::Wifi: return static_cast<int>(networks.size()) + 1 + (wifiSaved.empty() ? 0 : 1);
     case View::Update: return offered.version[0] ? 2 : 0;
     case View::Books: return bookCount;
@@ -708,6 +723,7 @@ void showBusy(const char* title, const char* text) {
 
 void endBusy() {
   busyTitle = nullptr;
+  lastActivityMs = millis();
   viewChanged = true;
   redraw();
 }
@@ -722,6 +738,11 @@ bool newer(const char* a, const char* b) {
   return false;
 }
 
+// Says so when a download is going through the phone, which is slower.
+void showRoute(const std::string& message) {
+  if (message == "via iPhone") showBusy(busyTitle, "Through your iPhone. Press Home to cancel.");
+}
+
 // Connects and reads index.json. On failure `why` says what went wrong.
 bool fetchIndex(JsonDocument& doc, std::string& why) {
   const NetConfig net = netLoad();
@@ -730,6 +751,7 @@ bool fetchIndex(JsonDocument& doc, std::string& why) {
     return false;
   }
   if (!netConnect(why)) return false;
+  showRoute(why);
   std::string body;
   int status = 0;
   const bool ok = netGet(net.store + "/index.json", body, 32 * 1024, status, why);
@@ -792,6 +814,7 @@ void installFromStore(int i) {
   char err[64] = {};
   bool ok = netConnect(why);
   if (ok) {
+    showRoute(why);
     SdMan.ensureDirectoryExists("/apps");
     ok = netDownload(netLoad().store + "/" + c.url, kIncomingBundle, kMaxBundle, why);
     netOff();
@@ -846,6 +869,7 @@ void installUpdate() {
                                   offered.signature.size()) == 0;
   if (ok) ok = netConnect(why);
   if (ok) {
+    showRoute(why);
     markRunningFirmwareGood();  // or the new image could not be rolled back to this one
     ok = netFirmware(netLoad().store + "/" + offered.url, offered.size, sig, sigLen, updateProgress, why);
     netOff();
@@ -1002,6 +1026,17 @@ void cycleTimeout() {
   redraw();
 }
 
+// ---------- deleting an installed app ----------
+
+void confirmDelete(bool yes) {
+  if (yes) {
+    uninstallApp(deleteId);
+    refreshInstalled();
+  }
+  setView(View::Launcher);
+  sel = 0;
+}
+
 void openEntry(const Entry& e) {
   if (e.installed) {
     openInstalled(e.id);
@@ -1019,7 +1054,6 @@ void openEntry(const Entry& e) {
     setView(View::Light);
     sel = 0;
   } else {
-    forgetArmed = false;
     setView(View::Settings);
     sel = 0;
   }
@@ -1414,15 +1448,14 @@ void renderSettings(UiApp::ScreenType& screen) {
   static char timeout[48];
   if (timeoutMinutes) snprintf(timeout, sizeof timeout, "sleep after %d minute%s", timeoutMinutes, timeoutMinutes == 1 ? "" : "s");
   else copyStr(timeout, "never sleep", sizeof timeout);
-  const Card cards[6] = {
+  const Card cards[5] = {
       {"Status", "firmware " COMPANION_VERSION ", battery, buttons", kIconActivity},
       {"Wi-Fi", wifi, kIconGauge},
       {"Store address", store, kIconList},
       {"Screen timeout", timeout, kIconPower},
       {"Firmware update", "check the store", kIconRotateCcw},
-      {"Forget paired phone", forgetArmed ? "Select again to confirm" : "pair a different phone", kIconX},
   };
-  drawCards(screen, 6, kHeaderHeight + 16, [&](int i) { return cards[i]; });
+  drawCards(screen, 5, kHeaderHeight + 16, [&](int i) { return cards[i]; });
   if (updateNote[0]) {
     text(screen, rect(kMargin, screenHeight() - 90, screenWidth() - 2 * kMargin, 56), updateNote, FontSmall,
          TextAlign::Center, Color::Black, 2);
@@ -1491,17 +1524,15 @@ void renderApp(UiApp::ScreenType& screen) {
   }
 }
 
-void renderPairing(UiApp::ScreenType& screen) {
-  drawHeader(screen, "Pair phone", nullptr, false);
-  char code[8];
-  snprintf(code, sizeof code, "%06lu", static_cast<unsigned long>(shownPasskey));
-  text(screen, rect(0, 240, screenWidth(), 160), code, FontHuge, TextAlign::Center);
-  text(screen, rect(40, 440, screenWidth() - 80, 84), "Type this code on your iPhone to pair it with this X4.",
-       FontBody, TextAlign::Center, Color::Black, 3);
+void renderDeleteApp(UiApp::ScreenType& screen) {
+  drawHeader(screen, "Delete app", nullptr);
+  static char title[56];
+  snprintf(title, sizeof title, "Delete %s", deleteName);
+  const Card cards[2] = {{title, "Removes the app and its saved data", kIconX}, {"Cancel", "Keep it", kIconChevronLeft}};
+  drawCards(screen, 2, kHeaderHeight + 16, [&](int i) { return cards[i]; });
 }
 
 void screenFn(UiApp::ScreenType& screen, void*) {
-  if (shownPasskey) return renderPairing(screen);
   if (busyTitle) return drawNotice(screen, kIconRotateCcw, busyTitle, busyText);
   switch (view) {
     case View::Store: renderStore(screen); break;
@@ -1509,6 +1540,7 @@ void screenFn(UiApp::ScreenType& screen, void*) {
     case View::Update: renderUpdate(screen); break;
     case View::Wifi: renderWifi(screen); break;
     case View::Keyboard: renderKeyboard(screen); break;
+    case View::DeleteApp: renderDeleteApp(screen); break;
     case View::App: renderApp(screen); break;
     case View::Launcher: renderLauncher(screen); break;
     case View::Books: renderBooks(screen); break;
@@ -1601,6 +1633,14 @@ bool idleAsleep = false;
   enterSleep(/*keepLatch=*/true);
 }
 
+// Home gives up on a download through the phone, which can take minutes.
+bool homePressedWhileBusy() {
+  InputEvent ev;
+  bool home = false;
+  while (xQueueReceive(inputQueue, &ev, 0) == pdTRUE) home = home || ev.type == Input::Home;
+  return home;
+}
+
 void openPowerMenu() {
   if (view == View::PowerMenu) return;
   menuReturnView = view;
@@ -1608,6 +1648,21 @@ void openPowerMenu() {
   menuReturnTop = listTop;
   setView(View::PowerMenu);
   sel = 0;
+}
+
+void longPress(float nx, float ny) {
+  if (view != View::Launcher) return;
+  const freeink::ui::Point p = freeink::ui::touchToLogical(app->device(), nx, ny);
+  const int top = 108, pitch = kRowHeight + kRowGap;
+  if (p.y < top || (p.y - top) % pitch >= kRowHeight) return;
+  const int i = listTop + (p.y - top) / pitch;
+  Entry entries[kMaxEntries];
+  const int n = buildLauncher(entries, kMaxEntries);
+  if (i >= n || !entries[i].installed) return;  // built-ins cannot be deleted
+  copyStr(deleteId, entries[i].id, sizeof deleteId);
+  copyStr(deleteName, entries[i].title, sizeof deleteName);
+  setView(View::DeleteApp);
+  sel = 1;  // Cancel
 }
 
 // ---------- input ----------
@@ -1638,8 +1693,8 @@ void activate(int i) {
     case View::Books: openBook(i); break;
     case View::Store: installFromStore(i); break;
     case View::Wifi: chooseNetwork(i); break;
+    case View::DeleteApp: confirmDelete(i == 0); break;
     case View::Settings:
-      if (i != 5) forgetArmed = false;
       updateNote[0] = '\0';
       if (i == 0) {
         refreshBattery();
@@ -1653,14 +1708,6 @@ void activate(int i) {
         cycleTimeout();
       } else if (i == 4) {
         openUpdate();
-      } else if (!forgetArmed) {
-        forgetArmed = true;
-        redraw();
-      } else {
-        forgetArmed = false;
-        bleForgetBonds();
-        copyStr(updateNote, "Also choose Forget This Device in iPhone Settings > Bluetooth", sizeof updateNote);
-        redraw();
       }
       break;
     case View::Update:
@@ -1731,7 +1778,6 @@ void handleTap(float nx, float ny) {
 
 void handleInput(const InputEvent& ev) {
   lastActivityMs = millis();
-  if (shownPasskey) return;  // the pairing code is up
   // Made while another screen was still showing, so not meant for this one.
   const bool stale = viewChanged || static_cast<int32_t>(ev.at - viewShownAt) < 0;
   switch (ev.type) {
@@ -1745,6 +1791,7 @@ void handleInput(const InputEvent& ev) {
     case Input::Right: if (!stale) move(1); break;
     case Input::SwipeRight: if (!stale) goBack(); break;
     case Input::Tap: if (!stale) handleTap(ev.x, ev.y); break;
+    case Input::LongPress: if (!stale) longPress(ev.x, ev.y); break;
   }
 }
 
@@ -1777,7 +1824,7 @@ void appsChanged(const char* removed) {
 
 void handleIncoming() {
   static Line line;
-  while (bleTakeLine(line)) {
+  while (relayTakeDeferred(line) || bleTakeLine(line)) {
     lastActivityMs = millis();  // a transfer or a live app keeps the X4 awake
     Result r;
     handleLine(line, r);
@@ -1867,6 +1914,7 @@ void setup() {
   if (!bleStart("X4 Companion")) Serial.println("BLE start failed");
 
   inputQueue = xQueueCreate(16, sizeof(InputEvent));
+  relayCancelled = homePressedWhileBusy;
   i2cLock = xSemaphoreCreateMutex();
   xTaskCreatePinnedToCore(keyTask, "keys", 4096, nullptr, 2, nullptr, 0);
   xTaskCreatePinnedToCore(touchTask, "touch", 6144, nullptr, 2, nullptr, 1);
@@ -1874,7 +1922,6 @@ void setup() {
 }
 
 void loop() {
-  blePoll();
   if (bleTakeConnect()) {
     sendHello();
     linkChanged();
@@ -1893,12 +1940,6 @@ void loop() {
     if (batteryPct != before) redraw();
   }
 
-  if (blePasskey() != shownPasskey) {
-    shownPasskey = blePasskey();
-    viewChanged = true;
-    redraw();
-  }
-
   if (appOpen) {
     lua.poll(millis());
     afterLua();
@@ -1909,7 +1950,6 @@ void loop() {
   while (xQueueReceive(inputQueue, &ev, 0) == pdTRUE) handleInput(ev);
 
   drawIfDirty();
-  if (blePasskey()) lastActivityMs = millis();  // someone is pairing
   if (timeoutMinutes && millis() - lastActivityMs > static_cast<uint32_t>(timeoutMinutes) * 60000u) idleSleep();
   delay(10);
 }

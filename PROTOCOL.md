@@ -1,6 +1,6 @@
 # X4 Companion protocol (v0.3)
 
-Since v0.3 the link is paired and encrypted. App, Store, Wi-Fi and update messages are
+Since 0.3.5 the link is not paired or encrypted. App, Store, Wi-Fi and update messages are
 listed in [APPS.md](APPS.md).
 
 ## Transport

@@ -10,6 +10,7 @@
 
 #include "bundle.h"
 #include "net.h"
+#include "relay.h"
 #include "text.h"
 
 namespace companion {
@@ -273,6 +274,7 @@ void handleLine(const Line& line, Result& r) {
   const char* t = doc["t"] | "";
   if (!strcmp(t, "ping")) {
     r.wantHello = true;  // the hello reply doubles as the pong
+    relaySetCapable(doc["relay"] | false);
     return;
   }
   if (!strcmp(t, "file")) return handleFile(doc, r);
@@ -305,6 +307,7 @@ void handleLine(const Line& line, Result& r) {
     serializeJson(doc["data"], r.msg);
     return;  // the app decides the reply
   }
+  if (!strncmp(t, "net", 3)) return;  // the tail of a cancelled transfer
   setErr(r, "unknown t");
 }
 

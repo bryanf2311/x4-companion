@@ -72,9 +72,7 @@ There are no timers: iOS suspends the app in the background and wakes it for Blu
 
 ## Bluetooth additions
 
-The link is now paired (LE Secure Connections with a 6-digit code shown on the X4) and encrypted. The device ignores writes until pairing completes, and sends nothing before then.
-
-The device may split one line over several notifications.
+The link is not paired or encrypted (since 0.3.5). The device may split one line over several notifications.
 
 `hello` gains: `"wifi":"<ssid or empty>"`, `"store":"<url or empty>"`, `"apps":<installed count>`.
 
@@ -97,6 +95,24 @@ Device to phone events (no reply expected):
 - `{"t":"app_close","id":"hello"}`
 - `{"t":"app_msg","id":"hello","data":{..}}`
 - `{"t":"wifistate","ok":true,"msg":"Connected, 192.168.1.20"}`
+
+## Phone relay
+
+Lets the X4 reach the internet with no Wi-Fi. The app says it can do this with
+`{"t":"ping","relay":true}`. Only GET is used. `id` numbers the request.
+
+| Direction | Line |
+|---|---|
+| X4 to phone | `{"t":"net","id":1,"url":"..","max":32768}` |
+| phone to X4 | `{"t":"netr","id":1,"status":200,"size":627}` |
+| phone to X4 | `{"t":"netd","id":1,"seq":0,"b64":".."}`, at most 690 bytes of data each, `seq` from 0 |
+| phone to X4 | `{"t":"nete","id":1}` when all `size` bytes are sent |
+| phone to X4 | `{"t":"neterr","id":1,"err":".."}` instead, on failure |
+| X4 to phone | `{"t":"netack","id":1,"seq":3}`: lines received. At most 6 may be unacknowledged. |
+| X4 to phone | `{"t":"netcancel","id":1}` |
+
+None of these get an `{"ok":..}` reply. The X4 uses the relay when its saved
+Wi-Fi network is not in range or cannot be joined.
 
 ## Store server
 

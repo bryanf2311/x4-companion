@@ -29,9 +29,11 @@ final class AppState: ObservableObject {
 
     private var channelNames: [String: String] = [:]
     private var host: PhoneAppHost!
+    private var relay: NetRelay!
 
     private init() {
         host = PhoneAppHost(ble: ble, log: { [weak self] text in self?.note(text) })
+        relay = NetRelay(ble: ble, log: { [weak self] text in self?.note(text) })
         let events = ble.events
         Task { [weak self] in
             for await event in events {
@@ -57,6 +59,14 @@ final class AppState: ObservableObject {
         case .ready:
             host.flush()
             Task { await refreshInstalled() }
+        case .netRequest(let id, let url, let max):
+            relay.start(id: id, url: url, max: max)
+        case .netAck(let id, let seq):
+            relay.ack(id: id, seq: seq)
+        case .netCancel(let id):
+            relay.cancel(id: id)
+        case .disconnected:
+            relay.finish()
         case .hello(let hello):
             note("Device: \(hello.summary)")
             let saved = UserDefaults.standard.string(forKey: StoreClient.urlKey) ?? ""

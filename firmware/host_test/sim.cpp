@@ -14,14 +14,9 @@ int gMarkedValid = 0;
 
 // ---- network stub: the "store" is a folder on this computer ----
 std::string gStoreDir;
-uint32_t gPasskey = 0;
-int gForgot = 0;
 companion::NetConfig gNet{"", "", "https://store.test"};
 namespace companion {
-uint32_t blePasskey() { return gPasskey; }
-void blePoll() {}
 const char* bleStateText() { return "secured"; }
-void bleForgetBonds() { gForgot++; }
 NetConfig netLoad() { return gNet; }
 void netSave(const NetConfig& c) { gNet = c; }
 std::vector<Network> gAir = {{"HomeNet", -45, false}, {"Cafe", -65, true}, {"Office", -80, false}};
@@ -282,12 +277,6 @@ int main(int, char** argv) {
   check(view == View::Books, "a double tap opens one screen only");
   home(); run(100);
 
-  // ---- pairing ----
-  step("pairing code is shown", View::Launcher, [] { gPasskey = 4217; });
-  shot("14-pairing");
-  step("buttons do nothing while pairing", View::Launcher, [] { press(7); }, false);
-  step("code goes away", View::Launcher, [] { gPasskey = 0; });
-
   // ---- store ----
   gNet.ssid = "HomeNet"; gNet.pass = companion::gAirPass;
   linkUp = true; connectFlag = true; run(100);
@@ -356,6 +345,94 @@ int main(int, char** argv) {
   check(installedCount == 0 && sentContains("signature is not valid"), "tampered bundle is refused");
   push(xte);
   check(installedCount == 1, "bundle pushed over Bluetooth installs");
+
+  // ---- deleting an installed app ----
+  home(); run(100);
+  static const auto hold = [](int x, int y) { place(x, y); gTouch.down = true; run(900); gTouch.down = false; run(80); };
+  step("long press on a built-in does nothing", View::Launcher, [] { hold(200, rowY(0, kL)); }, false);
+  step("long press on an app asks", View::DeleteApp, [] { hold(200, rowY(4, kL)); });
+  shot("29-delete");
+  check(sel == 1, "Cancel is selected to start with");
+  step("Cancel keeps it", View::Launcher, [] { tap(200, rowY(1, kS)); });
+  check(installedCount == 1, "still installed");
+  step("ask again", View::DeleteApp, [] { hold(200, rowY(4, kL)); });
+  step("Delete removes it", View::Launcher, [] { tap(200, rowY(0, kS)); });
+  check(installedCount == 0 && !std::filesystem::exists(gSdRoot + "/apps/hello") &&
+        !std::filesystem::exists(gSdRoot + "/apps-data/hello.json"), "app and its data are gone");
+  push(xte);
+  check(installedCount == 1, "and it can be installed again");
+
+  // ---- internet through the phone ----
+  {
+    static std::string body;
+    for (int i = 0; i < 40000; ++i) body += static_cast<char>(i * 31 % 251);
+    static std::atomic<int> mode{0}, maxUnacked{0};
+    static std::atomic<bool> stop{false};
+    std::thread fake([] {  // behaves like NetRelay.swift
+      static const char* k = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+      size_t offset = 0; int sent = 0, acked = 0; bool active = false; std::string id;
+      while (!stop) {
+        std::string line;
+        { std::lock_guard<std::mutex> g(bleM); if (!fromDevice.empty()) { line = fromDevice.front(); fromDevice.erase(fromDevice.begin()); } }
+        JsonDocument d;
+        if (!line.empty() && !deserializeJson(d, line)) {
+          const std::string t = d["t"] | "";
+          if (t == "net") {
+            id = std::to_string(d["id"].as<int>());
+            offset = 0; sent = acked = 0; active = true;
+            if (mode == 1) { phone("{\"t\":\"neterr\",\"id\":" + id + ",\"err\":\"no signal\"}"); active = false; }
+            else {
+              phone("{\"t\":\"ping\",\"relay\":true}");  // something else arriving meanwhile
+              phone("{\"t\":\"netr\",\"id\":" + id + ",\"status\":200,\"size\":" + std::to_string(body.size()) + "}");
+            }
+          } else if (t == "netack") acked = d["seq"].as<int>();
+          else if (t == "netcancel") active = false;
+        }
+        while (active && offset < body.size() && sent - acked < 6) {
+          const std::string c = body.substr(offset, 690);
+          std::string b;
+          for (size_t i = 0; i < c.size(); i += 3) {
+            uint32_t v = 0;
+            for (int j = 0; j < 3; ++j) v = v << 8 | (i + j < c.size() ? static_cast<uint8_t>(c[i + j]) : 0);
+            for (int j = 0; j < 4; ++j) b += i + j > c.size() ? '=' : k[v >> (18 - 6 * j) & 63];
+          }
+          const std::string l = "{\"t\":\"netd\",\"id\":" + id + ",\"seq\":" + std::to_string(sent) + ",\"b64\":\"" + b + "\"}";
+          if (l.size() > 1023) printf("FAIL  relay line too long\n");
+          phone(l);
+          offset += c.size(); ++sent;
+          maxUnacked = std::max(maxUnacked.load(), sent - acked);
+        }
+        if (active && offset >= body.size()) { phone("{\"t\":\"nete\",\"id\":" + id + "}"); active = false; }
+        delay(1);
+      }
+    });
+    { std::lock_guard<std::mutex> g(bleM); fromDevice.clear(); toDevice.clear(); }
+    linkUp = true;
+    companion::relaySetCapable(true);
+    std::string got, err;
+    int status = 0;
+    const auto sink = [&](const uint8_t* d, size_t n, size_t) { got.append(reinterpret_cast<const char*>(d), n); return true; };
+    check(companion::relayFetch("https://example.test/a", 100000, status, err, sink) && status == 200 && got == body,
+          "40 KB arrives intact through the phone");
+    check(maxUnacked <= 6, "never more than 6 lines in flight");
+    companion::Line held;
+    check(companion::relayTakeDeferred(held) && strstr(held.text, "ping"), "other lines are kept for later");
+    got.clear();
+    check(!companion::relayFetch("https://example.test/a", 1000, status, err, sink) && err == "file is too large", "size limit holds");
+    mode = 1;
+    check(!companion::relayFetch("https://example.test/a", 100000, status, err, sink) && err == "no signal", "phone errors are shown");
+    mode = 0;
+    companion::relayCancelled = [] { return true; };
+    check(!companion::relayFetch("https://example.test/a", 100000, status, err, sink) && err == "cancelled", "Home can cancel");
+    companion::relayCancelled = homePressedWhileBusy;
+    linkUp = false;
+    check(!companion::relayFetch("https://example.test/a", 100000, status, err, sink) && !companion::relayAvailable(), "needs the phone");
+    stop = true;
+    fake.join();
+    { std::lock_guard<std::mutex> g(bleM); fromDevice.clear(); toDevice.clear(); }
+    while (companion::relayTakeDeferred(held)) {}
+    linkUp = true;
+  }
 
   // ---- settings and update ----
   gNet.ssid.clear(); gNet.pass.clear(); companion::gJoins = 0;
@@ -440,9 +517,6 @@ int main(int, char** argv) {
   for (int i = 0; i < 5; ++i) tap(200, rowY(3, kS));
   run(100);
   check(timeoutMinutes == 5, "choices cycle through Never back to 5");
-  step("forget asks first", View::Settings, [] { tap(200, rowY(5, kS)); });
-  step("then forgets", View::Settings, [] { tap(200, rowY(5, kS)); });
-  check(gForgot == 1, "bonds cleared once");
   gNet.ssid = "HomeNet"; gNet.pass = companion::gAirPass;
   step("update screen offers the new version", View::Update, [] { tap(200, rowY(4, kS)); });
   check(!strcmp(offered.version, "9.0.0"), "9.0.0 offered");

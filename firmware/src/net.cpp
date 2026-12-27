@@ -13,6 +13,7 @@
 #include <memory>
 
 #include "crypto.h"
+#include "relay.h"
 #include "roots.h"
 
 // The store a new device starts with. Set at build time, not kept in the source.
@@ -29,6 +30,7 @@ constexpr uint32_t kStallMs = 15000;
 // Streams the body of a GET to `sink`, which returns false to stop.
 bool fetch(const std::string& url, size_t max, int& status, std::string& err,
            const std::function<bool(const uint8_t*, size_t, size_t)>& sink) {
+  if (WiFi.status() != WL_CONNECTED) return relayFetch(url, max, status, err, sink);
   std::unique_ptr<NetworkClient> client;
   if (url.rfind("https://", 0) == 0) {
     auto* secure = new NetworkClientSecure;
@@ -159,8 +161,21 @@ bool netJoin(const std::string& ssid, const std::string& pass, std::string& mess
   return true;
 }
 
+// Whether the saved network can be seen right now.
+static bool inRange(const std::string& ssid) {
+  std::vector<Network> seen;
+  std::string err;
+  if (!netScan(seen, err)) return false;
+  return std::any_of(seen.begin(), seen.end(), [&](const Network& n) { return n.ssid == ssid; });
+}
+
 bool netConnect(std::string& message) {
   const NetConfig c = netLoad();
+  // Away from home, don't spend 15 s trying a network that is not there.
+  if (relayAvailable() && WiFi.status() != WL_CONNECTED && (c.ssid.empty() || !inRange(c.ssid))) {
+    message = "via iPhone";
+    return true;
+  }
   if (c.ssid.empty()) {
     message = "Set up Wi-Fi in Settings first";
     return false;
@@ -169,7 +184,10 @@ bool netConnect(std::string& message) {
     message = WiFi.localIP().toString().c_str();
     return true;
   }
-  return netJoin(c.ssid, c.pass, message);
+  if (netJoin(c.ssid, c.pass, message)) return true;
+  if (!relayAvailable()) return false;
+  message = "via iPhone";
+  return true;
 }
 
 void netOff() {
