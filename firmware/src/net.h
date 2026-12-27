@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace companion {
 
@@ -13,7 +14,17 @@ struct NetConfig {
 NetConfig netLoad();
 void netSave(const NetConfig& config);
 
-bool netConnect(std::string& message);  // message: IP address, or why it failed
+struct Network {
+  std::string ssid;
+  int rssi;
+  bool open;
+};
+
+// Visible networks, strongest first, one entry per name.
+bool netScan(std::vector<Network>& out, std::string& err);
+// Joins a network without saving it. message: IP address, or why it failed.
+bool netJoin(const std::string& ssid, const std::string& pass, std::string& message);
+bool netConnect(std::string& message);  // the saved network
 void netOff();
 
 // GET into a string. False on a network error or a body larger than `max`.

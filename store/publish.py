@@ -87,7 +87,11 @@ def publish_firmware(version, notes):
     original = ini.read_text()
     try:
         ini.write_text(re.sub(r'(COMPANION_VERSION=\\")[0-9.]+', rf"\g<1>{version}", original))
-        subprocess.run([PIO, "run", "-e", "x4pro"], cwd=ROOT / "firmware", check=True)
+        env = dict(os.environ)
+        address = KEY.with_name("url")  # the public address new devices start with
+        if address.is_file():
+            env["X4_DEFAULT_STORE"] = address.read_text().strip()
+        subprocess.run([PIO, "run", "-e", "x4pro"], cwd=ROOT / "firmware", check=True, env=env)
         data = (ROOT / "firmware" / ".pio" / "build" / "x4pro" / "firmware.bin").read_bytes()
     finally:
         ini.write_text(original)

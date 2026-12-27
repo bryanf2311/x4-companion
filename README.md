@@ -1,4 +1,4 @@
-# X4 Companion (v0.3.0)
+# X4 Companion (v0.3.3)
 
 An open companion OS for the Xteink X4 Pro (e-ink). The iPhone is the brain:
 it pushes apps, AI channel status and books to the X4 over Bluetooth Low Energy.
@@ -91,7 +91,8 @@ TEAM_ID=YOURTEAMID BUNDLE_ID=com.yourname.x4companion ./scripts/build-ipa.sh
 1. Power the X4 Pro. It advertises as `X4 Companion`.
 2. In the iPhone app, connect. Type the 6-digit code from the X4 screen. If iOS has an
    old entry, first choose Forget This Device in Settings, Bluetooth.
-3. In the app's **Settings**, enter your Wi-Fi network (2.4 GHz) and the Store address.
+3. On the X4: Settings, Wi-Fi. Pick your network (2.4 GHz) and type the password.
+   The Store address can be changed under Settings, Store address.
 4. Open **Store** on the X4 or in the app and install Hello World.
 5. Do not swipe the iPhone app away: iOS then stops reconnecting until you open it again.
 

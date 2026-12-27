@@ -20,6 +20,8 @@ jobs:
 
       - name: Build X4 Pro firmware
         working-directory: firmware
+        env:
+          X4_DEFAULT_STORE: ${{ secrets.X4_DEFAULT_STORE }}
         run: pio run -e x4pro
 
       - name: Merge into one flashable image

@@ -16,13 +16,25 @@ int gMarkedValid = 0;
 std::string gStoreDir;
 uint32_t gPasskey = 0;
 int gForgot = 0;
-companion::NetConfig gNet{"HomeNet", "secret", "https://store.test"};
+companion::NetConfig gNet{"", "", "https://store.test"};
 namespace companion {
 uint32_t blePasskey() { return gPasskey; }
 void bleForgetBonds() { gForgot++; }
 NetConfig netLoad() { return gNet; }
 void netSave(const NetConfig& c) { gNet = c; }
-bool netConnect(std::string& m) { m = "192.168.1.20"; return true; }
+std::vector<Network> gAir = {{"HomeNet", -45, false}, {"Cafe", -65, true}, {"Office", -80, false}};
+std::string gAirPass = "Tr0ub4!r&x_9";
+int gJoins = 0;
+bool netScan(std::vector<Network>& out, std::string&) { out = gAir; return true; }
+bool netJoin(const std::string& ssid, const std::string& pass, std::string& m) {
+  gJoins++;
+  for (const auto& n : gAir) {
+    if (n.ssid == ssid && (n.open || pass == gAirPass)) { m = "192.168.1.20"; return true; }
+  }
+  m = "Could not join " + ssid + ". Check the password.";
+  return false;
+}
+bool netConnect(std::string& m) { return netJoin(gNet.ssid, gNet.pass, m); }
 void netOff() {}
 static bool fetch(const std::string& url, std::string& body) {
   if (url.rfind("https://store.test/", 0) != 0) return false;
@@ -275,6 +287,7 @@ int main(int, char** argv) {
   step("code goes away", View::Launcher, [] { gPasskey = 0; });
 
   // ---- store ----
+  gNet.ssid = "HomeNet"; gNet.pass = companion::gAirPass;
   linkUp = true; connectFlag = true; run(100);
   home(); run(100);
   step("Store lists the catalog", View::Store, [] { tap(200, rowY(1, kL)); });
@@ -343,14 +356,87 @@ int main(int, char** argv) {
   check(installedCount == 1, "bundle pushed over Bluetooth installs");
 
   // ---- settings and update ----
+  gNet.ssid.clear(); gNet.pass.clear(); companion::gJoins = 0;
   home(); run(100);
   step("Settings", View::Settings, [] { tap(200, rowY(3, kL)); });
-  step("test Wi-Fi shows the result", View::Settings, [] { tap(200, rowY(1, kS)); });
+  // Taps a key by its label, switching layers as a person would.
+  static const auto key = [](const std::string& label) {
+    int x = 0, y = 0;
+    const auto press = [&](const char* l) { if (!keyboard.find(l, x, y)) return false; tap(x, y); return true; };
+    if (keyboard.find(label.c_str(), x, y)) { tap(x, y); return true; }
+    for (const char* change : {"123", "#+=", "abc", "Aa", "123", "#+=", "abc", "Aa"}) {
+      if (!press(change)) continue;
+      if (press(label.c_str())) return true;
+    }
+    return false;
+  };
+  static const auto type = [](const std::string& t) {
+    for (char c : t) if (!key(c == ' ' ? "space" : std::string(1, c))) return false;
+    return true;
+  };
+
+  step("Wi-Fi lists networks", View::Wifi, [] { tap(200, rowY(1, kS)); });
+  check(networks.size() == 3 && currentListCount() == 4, "three networks and Scan again");
   shot("21-wifi");
-  step("forget asks first", View::Settings, [] { tap(200, rowY(3, kS)); });
-  step("then forgets", View::Settings, [] { tap(200, rowY(3, kS)); });
+  step("secured network asks for the password", View::Keyboard, [] { tap(200, rowY(0, kS)); });
+  shot("22-keyboard");
+  step("short password is refused", View::Keyboard, [] { type("abc"); key("Join"); });
+  check(tooShort && companion::gJoins == 0, "and says why");
+  step("swipe back returns to the list", View::Wifi, [] { swipe(80, 380, 400); });
+  step("password screen again", View::Keyboard, [] { tap(200, rowY(0, kS)); });
+  check(type("wrongpass1") && keyboard.text() == "wrongpass1", "typing works");
+  step("wrong password is reported", View::Wifi, [] { key("Join"); });
+  check(gNet.ssid.empty() && strstr(wifiNote, "Check the password"), "nothing saved");
+  shot("23-wifi-wrong");
+  step("try again", View::Keyboard, [] { tap(200, rowY(0, kS) + 52); });
+  check(type("Tr0ub4!r&x_9"), "capitals, digits and symbols can all be typed");
+  check(keyboard.text() == "Tr0ub4!r&x_9", keyboard.text().c_str());
+  step("Show reveals it", View::Keyboard, [] { key("Show"); });
+  shot("24-keyboard-shown");
+  step("Del removes one", View::Keyboard, [] { key("Del"); });
+  type("9");
+  step("right password joins", View::Wifi, [] { key("Join"); });
+  check(gNet.ssid == "HomeNet" && gNet.pass == "Tr0ub4!r&x_9", "saved after joining");
+  check(currentListCount() == 5, "Forget is offered");
+  shot("25-wifi-joined");
+  {
+    companion::Keyboard all;
+    all.start("", 200, false, "Save");
+    std::string typed;
+    for (char c = 32; c < 127; ++c) {
+      const std::string label = c == ' ' ? "space" : std::string(1, c);
+      int x, y;
+      bool found = all.find(label.c_str(), x, y);
+      for (const char* change : {"123", "#+=", "abc", "Aa", "123", "#+=", "abc", "Aa"}) {
+        if (found) break;
+        if (all.find(change, x, y)) all.tap(x, y);
+        found = all.find(label.c_str(), x, y);
+      }
+      if (found && all.find(label.c_str(), x, y)) { all.tap(x, y); typed += c; }
+    }
+    std::string every; for (char c = 32; c < 127; ++c) every += c;
+    check(all.text() == every && typed == every, "every printable ASCII character has a key");
+  }
+  step("open network joins without a password", View::Wifi, [] { tap(200, rowY(1, kS) + 52); });
+  check(gNet.ssid == "Cafe" && gNet.pass.empty(), "open network saved");
+  step("Forget saved network", View::Wifi, [] { tap(200, rowY(4, kS) + 52); });
+  check(gNet.ssid.empty(), "forgotten");
+  step("header arrow to Settings", View::Settings, [] { tap(30, 40); });
+  step("store address opens the keyboard", View::Keyboard, [] { tap(200, rowY(2, kS)); });
+  check(keyboard.text() == "https://store.test", "prefilled");
+  shot("26-store-address");
+  step("Save", View::Settings, [] { type("/x/"); key("Save"); });
+  check(gNet.store == "https://store.test/x", "saved without the trailing slash");
+  step("edit it back", View::Keyboard, [] { tap(200, rowY(2, kS)); });
+  step("and save", View::Settings, [] { key("Del"); key("Del"); key("Save"); });
+  check(gNet.store == "https://store.test", "restored");
+  step("Settings shows it", View::Settings, [] { press(0); });
+  shot("27-settings");
+  step("forget asks first", View::Settings, [] { tap(200, rowY(4, kS)); });
+  step("then forgets", View::Settings, [] { tap(200, rowY(4, kS)); });
   check(gForgot == 1, "bonds cleared once");
-  step("update screen offers the new version", View::Update, [] { tap(200, rowY(2, kS)); });
+  gNet.ssid = "HomeNet"; gNet.pass = companion::gAirPass;
+  step("update screen offers the new version", View::Update, [] { tap(200, rowY(3, kS)); });
   check(!strcmp(offered.version, "9.0.0"), "9.0.0 offered");
   shot("22-update");
   check(exitOf([] { tap(200, rowY(0, kS)); run(300); }) == "restart", "update installs and restarts");

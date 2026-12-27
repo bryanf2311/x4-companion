@@ -8,11 +8,17 @@
 #include <Update.h>
 #include <WiFi.h>
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 
 #include "crypto.h"
 #include "roots.h"
+
+// The store a new device starts with. Set at build time, not kept in the source.
+#ifndef X4_DEFAULT_STORE
+#define X4_DEFAULT_STORE ""
+#endif
 
 namespace companion {
 namespace {
@@ -89,6 +95,7 @@ NetConfig netLoad() {
     c.store = p.getString("store", "").c_str();
     p.end();
   }
+  if (c.store.empty()) c.store = X4_DEFAULT_STORE;
   return c;
 }
 
@@ -97,27 +104,52 @@ void netSave(const NetConfig& c) {
   if (!p.begin("x4", false)) return;
   p.putString("ssid", c.ssid.c_str());
   p.putString("pass", c.pass.c_str());
-  p.putString("store", c.store.c_str());
+  p.putString("store", c.store == X4_DEFAULT_STORE ? "" : c.store.c_str());
   p.end();
 }
 
-bool netConnect(std::string& message) {
-  const NetConfig c = netLoad();
-  if (c.ssid.empty()) {
-    message = "Set up Wi-Fi in the phone app first";
+bool netScan(std::vector<Network>& out, std::string& err) {
+  out.clear();
+  WiFi.persistent(false);
+  if (!WiFi.mode(WIFI_STA)) {
+    err = "Wi-Fi could not start";
     return false;
   }
-  if (WiFi.status() == WL_CONNECTED) {
-    message = WiFi.localIP().toString().c_str();
-    return true;
+  int n = WiFi.scanNetworks();
+  if (n < 0) {  // the first scan after power-up can fail
+    delay(200);
+    n = WiFi.scanNetworks();
   }
+  for (int i = 0; i < n; ++i) {
+    const std::string name = WiFi.SSID(i).c_str();
+    if (name.empty()) continue;  // hidden network
+    const int rssi = WiFi.RSSI(i);
+    const bool open = WiFi.encryptionType(i) == WIFI_AUTH_OPEN;
+    auto same = std::find_if(out.begin(), out.end(), [&](const Network& x) { return x.ssid == name; });
+    if (same == out.end()) out.push_back({name, rssi, open});
+    else if (rssi > same->rssi) *same = {name, rssi, open};
+  }
+  WiFi.scanDelete();
+  netOff();
+  if (n < 0) {
+    err = "Scan failed. Try again.";
+    return false;
+  }
+  std::sort(out.begin(), out.end(), [](const Network& a, const Network& b) { return a.rssi > b.rssi; });
+  return true;
+}
+
+bool netJoin(const std::string& ssid, const std::string& pass, std::string& message) {
   WiFi.persistent(false);
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(c.ssid.c_str(), c.pass.c_str());
+  if (!WiFi.mode(WIFI_STA)) {
+    message = "Wi-Fi could not start";
+    return false;
+  }
+  WiFi.begin(ssid.c_str(), pass.c_str());
   const uint32_t start = millis();
   while (WiFi.status() != WL_CONNECTED) {
     if (millis() - start > kConnectMs) {
-      message = "Could not join " + c.ssid;
+      message = "Could not join " + ssid + (pass.empty() ? "" : ". Check the password.");
       netOff();
       return false;
     }
@@ -125,6 +157,19 @@ bool netConnect(std::string& message) {
   }
   message = WiFi.localIP().toString().c_str();
   return true;
+}
+
+bool netConnect(std::string& message) {
+  const NetConfig c = netLoad();
+  if (c.ssid.empty()) {
+    message = "Set up Wi-Fi in Settings first";
+    return false;
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    message = WiFi.localIP().toString().c_str();
+    return true;
+  }
+  return netJoin(c.ssid, c.pass, message);
 }
 
 void netOff() {

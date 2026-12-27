@@ -50,6 +50,7 @@
 #include "draw.h"
 #include "fonts.h"
 #include "icons.h"
+#include "keyboard.h"
 #include "luaapp.h"
 #include "model.h"
 #include "net.h"
@@ -75,14 +76,14 @@ using freeink::ui::TextStyle;
 namespace {
 
 #ifndef COMPANION_VERSION
-#define COMPANION_VERSION "0.3.0"
+#define COMPANION_VERSION "0.3.3"
 #endif
 
 enum : ActionId { ActionSelect = 1 };
 
 
 
-enum class View : uint8_t { Launcher, Books, Book, AppList, AppText, AppStatus, SysStatus, PowerMenu, Light, Off, Store, Settings, App, Update };
+enum class View : uint8_t { Launcher, Books, Book, AppList, AppText, AppStatus, SysStatus, PowerMenu, Light, Off, Store, Settings, App, Update, Wifi, Keyboard };
 
 constexpr int kMaxBooks = 24;
 constexpr int kBookLen = 48;
@@ -198,6 +199,16 @@ char busyText[96] = {};
 uint32_t shownPasskey = 0;
 bool forgetArmed = false;
 bool markedValid = false;
+
+// Wi-Fi setup and text entry.
+constexpr int kMaxNetworks = 20;
+std::vector<Network> networks;
+std::string wifiSaved;  // name of the saved network, as of the last scan or join
+std::string wifiTarget;
+char wifiNote[96] = {};
+companion::Keyboard keyboard;
+enum class Typing { WifiPassword, StoreAddress } typing = Typing::WifiPassword;
+bool tooShort = false;
 
 // ---------- input events ----------
 
@@ -661,7 +672,8 @@ int currentListCount() {
   switch (view) {
     case View::Launcher: return launcherCount();
     case View::Store: return catalogCount;
-    case View::Settings: return 4;
+    case View::Settings: return 5;
+    case View::Wifi: return static_cast<int>(networks.size()) + 1 + (wifiSaved.empty() ? 0 : 1);
     case View::Update: return offered.version[0] ? 2 : 0;
     case View::Books: return bookCount;
     case View::PowerMenu: return kPowerMenuCount;
@@ -707,7 +719,7 @@ bool newer(const char* a, const char* b) {
 bool fetchIndex(JsonDocument& doc, std::string& why) {
   const NetConfig net = netLoad();
   if (net.store.empty()) {
-    why = "Set the store address in the phone app first";
+    why = "Set the store address in Settings first";
     return false;
   }
   if (!netConnect(why)) return false;
@@ -863,6 +875,111 @@ void testWifi() {
   endBusy();
 }
 
+// ---------- Wi-Fi setup ----------
+
+void scanWifi() {
+  wifiSaved = netLoad().ssid;
+  showBusy("Wi-Fi", "Looking for networks...");
+  std::string err;
+  if (netScan(networks, err)) {
+    if (networks.size() > kMaxNetworks) networks.resize(kMaxNetworks);
+    if (networks.empty()) copyStr(wifiNote, "No networks found (2.4 GHz only)", sizeof wifiNote);
+  } else {
+    copyDisplay(wifiNote, err.c_str(), sizeof wifiNote);
+  }
+  sel = 0;
+  endBusy();
+}
+
+void openWifi() {
+  setView(View::Wifi);
+  sel = 0;
+  wifiNote[0] = '\0';
+  networks.clear();
+  scanWifi();
+}
+
+void askPassword(const std::string& ssid) {
+  wifiTarget = ssid;
+  tooShort = false;
+  typing = Typing::WifiPassword;
+  keyboard.start("", 64, true, "Join");
+  setView(View::Keyboard);
+}
+
+// Saves the network only once it has actually been joined.
+void joinWifi(const std::string& ssid, const std::string& pass) {
+  showBusy("Wi-Fi", "Joining...");
+  std::string message;
+  const bool ok = netJoin(ssid, pass, message);
+  netOff();
+  if (ok) {
+    NetConfig net = netLoad();
+    net.ssid = ssid;
+    net.pass = pass;
+    netSave(net);
+    wifiSaved = ssid;
+  }
+  static char name[40];
+  copyDisplay(name, ssid.c_str(), sizeof name);
+  if (ok) snprintf(wifiNote, sizeof wifiNote, "Connected to %s and saved", name);
+  else copyDisplay(wifiNote, message.c_str(), sizeof wifiNote);
+  setView(View::Wifi);
+  sel = 0;
+  endBusy();
+}
+
+void chooseNetwork(int i) {
+  const int count = static_cast<int>(networks.size());
+  wifiNote[0] = '\0';
+  if (i == count) return scanWifi();
+  if (i > count) {  // forget the saved network
+    NetConfig net = netLoad();
+    net.ssid.clear();
+    net.pass.clear();
+    netSave(net);
+    wifiSaved.clear();
+    copyStr(wifiNote, "Network forgotten", sizeof wifiNote);
+    sel = 0;
+    redraw();
+    return;
+  }
+  const Network n = networks[i];
+  const NetConfig net = netLoad();
+  if (n.ssid == net.ssid) {
+    joinWifi(n.ssid, net.pass);
+    if (!n.open && !strncmp(wifiNote, "Could not", 9)) askPassword(n.ssid);  // it may have changed
+  } else if (n.open) {
+    joinWifi(n.ssid, "");
+  } else {
+    askPassword(n.ssid);
+  }
+}
+
+void editStore() {
+  const std::string now = netLoad().store;
+  typing = Typing::StoreAddress;
+  keyboard.start(now.empty() ? "https://" : now, 200, false, "Save");
+  setView(View::Keyboard);
+}
+
+void submitKeyboard() {
+  const std::string text = keyboard.text();
+  if (typing == Typing::WifiPassword) {
+    if (text.size() >= 8) return joinWifi(wifiTarget, text);  // WPA needs at least 8
+    tooShort = true;
+    redraw();
+    return;
+  }
+  NetConfig net = netLoad();
+  net.store = text == "https://" ? "" : text;
+  while (!net.store.empty() && net.store.back() == '/') net.store.pop_back();
+  netSave(net);
+  copyStr(updateNote, "Store address saved", sizeof updateNote);
+  setView(View::Settings);
+  sel = 2;
+}
+
 void openEntry(const Entry& e) {
   if (e.installed) {
     openInstalled(e.id);
@@ -925,8 +1042,16 @@ void goBack() {
         sel = 0;
       }
       return;
+    case View::Keyboard:
+      if (typing == Typing::WifiPassword) {
+        setView(View::Wifi);
+        sel = 0;
+        return;
+      }
+      [[fallthrough]];
     case View::SysStatus:
     case View::Update:
+    case View::Wifi:
       setView(View::Settings);
       sel = 0;
       return;
@@ -1258,18 +1383,65 @@ void renderSettings(UiApp::ScreenType& screen) {
   drawHeader(screen, "Settings", nullptr);
   static char wifi[64];
   const NetConfig net = netLoad();
-  snprintf(wifi, sizeof wifi, "%s", net.ssid.empty() ? "not set: use the phone app" : net.ssid.c_str());
-  const Card cards[4] = {
+  copyDisplay(wifi, net.ssid.empty() ? "not set" : net.ssid.c_str(), sizeof wifi);
+  static char store[64];
+  const size_t scheme = net.store.find("://");
+  copyDisplay(store, net.store.empty() ? "not set" : net.store.c_str() + (scheme == std::string::npos ? 0 : scheme + 3),
+              sizeof store);
+  const Card cards[5] = {
       {"Status", "firmware " COMPANION_VERSION ", battery, buttons", kIconActivity},
-      {"Test Wi-Fi", wifi, kIconGauge},
+      {"Wi-Fi", wifi, kIconGauge},
+      {"Store address", store, kIconList},
       {"Firmware update", "check the store", kIconRotateCcw},
       {"Forget paired phone", forgetArmed ? "Select again to confirm" : "pair a different phone", kIconX},
   };
-  drawCards(screen, 4, kHeaderHeight + 16, [&](int i) { return cards[i]; });
+  drawCards(screen, 5, kHeaderHeight + 16, [&](int i) { return cards[i]; });
   if (updateNote[0]) {
     text(screen, rect(kMargin, screenHeight() - 90, screenWidth() - 2 * kMargin, 56), updateNote, FontSmall,
          TextAlign::Center, Color::Black, 2);
   }
+}
+
+void renderWifi(UiApp::ScreenType& screen) {
+  drawHeader(screen, "Wi-Fi", nullptr);
+  static char names[kMaxNetworks][40];
+  static char subs[kMaxNetworks][48];
+  int top = kHeaderHeight + 16;
+  if (wifiNote[0]) {
+    text(screen, rect(kMargin, top - 8, screenWidth() - 2 * kMargin, 52), wifiNote, FontSmall, TextAlign::Left,
+         Color::Black, 2);
+    top += 52;
+  }
+  const int count = static_cast<int>(networks.size());
+  drawCards(screen, currentListCount(), top, [&](int i) {
+    Card card;
+    if (i == count) {
+      card.title = "Scan again";
+      card.icon = kIconRotateCcw;
+    } else if (i > count) {
+      card.title = "Forget saved network";
+      card.icon = kIconX;
+    } else {
+      const Network& n = networks[i];
+      copyDisplay(names[i], n.ssid.c_str(), sizeof names[i]);
+      snprintf(subs[i], sizeof subs[i], "%s%s, %s signal", n.ssid == wifiSaved ? "Saved, " : "",
+               n.open ? "open" : "secured", n.rssi > -60 ? "strong" : n.rssi > -72 ? "good" : "weak");
+      card.title = names[i];
+      card.sub = subs[i];
+    }
+    return card;
+  });
+}
+
+void renderKeyboard(UiApp::ScreenType& screen) {
+  const bool wifi = typing == Typing::WifiPassword;
+  drawHeader(screen, wifi ? "Password" : "Store address", nullptr);
+  static char name[40];
+  copyDisplay(name, wifiTarget.c_str(), sizeof name);
+  text(screen, rect(20, 100, screenWidth() - 40, 40), wifi ? name : "For apps and updates", FontBody);
+  if (wifi) text(screen, rect(20, 138, screenWidth() - 40, 28), tooShort ? "Too short: at least 8 characters" : "At least 8 characters",
+                     FontSmall);
+  keyboard.draw(screen.target());
 }
 
 void renderUpdate(UiApp::ScreenType& screen) {
@@ -1308,6 +1480,8 @@ void screenFn(UiApp::ScreenType& screen, void*) {
     case View::Store: renderStore(screen); break;
     case View::Settings: renderSettings(screen); break;
     case View::Update: renderUpdate(screen); break;
+    case View::Wifi: renderWifi(screen); break;
+    case View::Keyboard: renderKeyboard(screen); break;
     case View::App: renderApp(screen); break;
     case View::Launcher: renderLauncher(screen); break;
     case View::Books: renderBooks(screen); break;
@@ -1425,21 +1599,19 @@ void activate(int i) {
     }
     case View::Books: openBook(i); break;
     case View::Store: installFromStore(i); break;
+    case View::Wifi: chooseNetwork(i); break;
     case View::Settings:
-      if (i != 3) forgetArmed = false;
+      if (i != 4) forgetArmed = false;
       updateNote[0] = '\0';
       if (i == 0) {
         refreshBattery();
         setView(View::SysStatus);
         sel = 0;
       } else if (i == 1) {
-        std::string message;
-        showBusy("Wi-Fi", "Joining...");
-        const bool ok = netConnect(message);
-        netOff();
-        snprintf(updateNote, sizeof updateNote, "%s%s", ok ? "Connected, " : "", message.c_str());
-        endBusy();
+        openWifi();
       } else if (i == 2) {
+        editStore();
+      } else if (i == 3) {
         openUpdate();
       } else if (!forgetArmed) {
         forgetArmed = true;
@@ -1498,6 +1670,10 @@ void handleTap(float nx, float ny) {
   const freeink::ui::Point p = freeink::ui::touchToLogical(app->device(), nx, ny);
   if (view != View::Launcher && p.y < kHeaderHeight && p.x < screenWidth() / 3) {
     goBack();  // the header arrow
+  } else if (view == View::Keyboard) {
+    const auto result = keyboard.tap(p.x, p.y);
+    if (result == companion::Keyboard::Result::Submit) submitKeyboard();
+    else if (result == companion::Keyboard::Result::Changed) redraw();
   } else if (view == View::App) {
     lua.tap(p.x, p.y);
     afterLua();
