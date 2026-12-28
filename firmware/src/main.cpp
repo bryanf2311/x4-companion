@@ -1,5 +1,6 @@
 // X4 Companion OS for the Xteink X4 Pro.
-//   Launcher: Books, Store, Light, Settings, installed .xte apps, pushed screens.
+//   Home: a dashboard with the date, a morning brief and the weather (dashboard.cpp).
+//   Apps: Books, Store, Light, Settings, installed .xte apps, pushed screens.
 //   Store and firmware updates use Wi-Fi; see APPS.md.
 //   Apps: list (tap a row to send an event to the phone), text, status.
 //   Books: .txt / .md files in /books on the SD card. Works without a phone.
@@ -8,7 +9,7 @@
 //   Left / Right button : move selection, previous / next page, dimmer / brighter
 //   Tap a row           : open it
 //   Tap a page          : left half = previous page, right half = next page
-//   Home pad            : launcher
+//   Home pad            : the dashboard
 //   Swipe right         : back one level
 //   Tap the header arrow: back one level
 //   Power click         : sleep (wake with the power button); in the menu: pick the item
@@ -41,6 +42,8 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 
+#include <ctime>
+
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -48,6 +51,7 @@
 
 #include "ble_link.h"
 #include "bundle.h"
+#include "dashboard.h"
 #include "draw.h"
 #include "fonts.h"
 #include "icons.h"
@@ -78,14 +82,14 @@ using freeink::ui::TextStyle;
 namespace {
 
 #ifndef COMPANION_VERSION
-#define COMPANION_VERSION "0.3.8"
+#define COMPANION_VERSION "0.4.0"
 #endif
 
 enum : ActionId { ActionSelect = 1 };
 
 
 
-enum class View : uint8_t { Launcher, Books, Book, AppList, AppText, AppStatus, SysStatus, PowerMenu, Light, Off, Store, Settings, App, Update, Wifi, Keyboard, DeleteApp };
+enum class View : uint8_t { Launcher, Books, Book, AppList, AppText, AppStatus, SysStatus, PowerMenu, Light, Off, Store, Settings, App, Update, Wifi, Keyboard, DeleteApp, Home, Detail, DashSettings };
 
 constexpr int kMaxBooks = 24;
 constexpr int kBookLen = 48;
@@ -132,7 +136,7 @@ InputManager buttons;
 BatteryMonitor battery;
 UiApp* app = nullptr;
 
-View view = View::Launcher;
+View view = View::Home;
 int sel = 0;
 char appId[kIdLen] = {};
 char bookNames[kMaxBooks][kBookLen];
@@ -154,7 +158,7 @@ char lastDisconnect[40] = "none yet";
 // Power menu (hold the power button).
 constexpr uint32_t kMenuHoldMs = 700;
 constexpr int kPowerMenuCount = 3;  // Restart, Power off, Cancel
-View menuReturnView = View::Launcher;
+View menuReturnView = View::Home;
 int menuReturnSel = 0;
 int menuReturnTop = 0;
 uint32_t openAppSeq = 0;  // update number of the app on screen
@@ -218,8 +222,34 @@ std::string wifiSaved;  // name of the saved network, as of the last scan or joi
 std::string wifiTarget;
 char wifiNote[96] = {};
 companion::Keyboard keyboard;
-enum class Typing { WifiPassword, StoreAddress } typing = Typing::WifiPassword;
+enum class Typing { WifiPassword, StoreAddress, Town } typing = Typing::WifiPassword;
 bool tooShort = false;
+
+// Home screen: what it shows and when it was last fetched.
+constexpr uint32_t kPhoneWaitMs = 8000;       // time for the iPhone to connect after waking
+constexpr uint32_t kDashEveryMs = 3600000;    // then once an hour while it is showing
+constexpr uint32_t kQuietMs = 1500;           // never start fetching under the user's finger
+constexpr char kBriefFile[] = "/brief/today";
+constexpr char kWeatherFile[] = "/brief/weather";
+DashSettings dset;
+Brief brief;
+Weather weather;
+DashLayout dashShown;
+int dashPage = 0;
+bool dashPending = false;   // fetch as soon as there is a way to
+bool dashUpdating = false;
+bool dashAsleep = false;
+bool fromHome = false;      // the open book or card goes back to Home
+uint32_t dashTriedAt = 0;
+uint32_t lastInputMs = 0;
+std::string dashProblem;
+std::string detailText;
+char lastBook[kBookLen] = {};
+bool forceFull = false;
+
+bool dashConfigured() { return !dset.code.empty() || dset.hasTown(); }
+bool homePressedWhileBusy();
+bool drawSleepDashboard();
 
 // ---------- input events ----------
 
@@ -439,6 +469,9 @@ void sendHello() {
   doc["wifi"] = net.ssid;
   doc["store"] = net.store;
   doc["apps"] = installedCount;
+  doc["town"] = dset.town;
+  doc["code"] = !dset.code.empty();
+  doc["brief"] = brief.generated;
   std::string line;
   serializeJson(doc, line);
   line += '\n';
@@ -539,6 +572,14 @@ void pagerPrev() {
 void openBook(int index) {
   if (index < 0 || index >= bookCount) return;
   copyStr(bookFile, bookNames[index], kBookLen);
+  if (strcmp(lastBook, bookFile)) {
+    copyStr(lastBook, bookFile, kBookLen);
+    Preferences p;
+    if (p.begin("x4", false)) {
+      p.putString("lastbook", lastBook);
+      p.end();
+    }
+  }
   snprintf(pager.path, sizeof pager.path, "/books/%s", bookFile);
   snprintf(pager.progressPath, sizeof pager.progressPath, "/books/.pos/%s.pos", bookFile);
   pager.src = TextSource{};
@@ -691,9 +732,11 @@ int launcherCount() {
 
 int currentListCount() {
   switch (view) {
+    case View::Home: return static_cast<int>(dashShown.cards.size()) + 3;  // cards, Apps, Keep reading, date
+    case View::DashSettings: return 5;
     case View::Launcher: return launcherCount();
     case View::Store: return catalogCount;
-    case View::Settings: return 5;
+    case View::Settings: return 6;
     case View::DeleteApp: return 2;
     case View::Wifi: return static_cast<int>(networks.size()) + 1 + (wifiSaved.empty() ? 0 : 1);
     case View::Update: return offered.version[0] ? 2 : 0;
@@ -906,6 +949,247 @@ void testWifi() {
   endBusy();
 }
 
+// ---------- home screen data ----------
+
+std::string readSmallFile(const char* path, size_t max) {
+  std::string out;
+  if (!sdOk) return out;
+  FsFile f = SdMan.open(path, O_RDONLY);
+  if (!f) return out;
+  const size_t n = f.fileSize();
+  if (n > 0 && n <= max) {
+    out.resize(n);
+    if (f.read(&out[0], n) != static_cast<int>(n)) out.clear();
+  }
+  f.close();
+  return out;
+}
+
+// Written next to the old file first, so a failure never loses the last good one.
+void writeSmallFile(const char* path, const std::string& data) {
+  if (!sdOk) return;
+  SdMan.ensureDirectoryExists("/brief");
+  FsFile f = SdMan.open("/brief/new", O_WRONLY | O_CREAT | O_TRUNC);
+  if (!f) return;
+  const bool ok = f.write(data.data(), data.size()) == data.size();
+  f.close();
+  if (!ok) return;
+  SdMan.remove(path);
+  SdMan.rename("/brief/new", path);
+}
+
+void loadDashCache() {
+  dset = dashLoadSettings();
+  brief = Brief{};
+  weather = Weather{};
+  std::string why;
+  const std::string blob = readSmallFile(kBriefFile, kMaxBriefBytes);
+  if (!blob.empty() && !dset.code.empty()) openBrief(blob, dset.code, brief, why);
+  const std::string saved = readSmallFile(kWeatherFile, 4096);
+  if (saved.size() > 1) parseWeather(saved.substr(1), saved[0] == 'F', weather);
+}
+
+DashView dashView() {
+  DashView v;
+  v.brief = &brief;
+  v.weather = &weather;
+  v.settings = &dset;
+  const time_t now = time(nullptr);
+  Preferences p;
+  if (p.begin("x4", true)) {
+    const int offset = p.getInt("tzoff", INT32_MIN);
+    p.end();
+    if (offset != INT32_MIN && now > 1700000000) {
+      v.time.known = true;
+      v.time.now = now;
+      v.time.offset = offset;
+    }
+  }
+  v.battery = batteryPct;
+  v.linked = bleConnected();
+  v.updating = dashUpdating;
+  v.asleep = dashAsleep;
+  if (lastBook[0] && sdOk) {
+    char path[80];
+    snprintf(path, sizeof path, "/books/%s", lastBook);
+    v.hasBook = SdMan.exists(path);
+  }
+  v.problem = dashProblem.empty() ? nullptr : dashProblem.c_str();
+  return v;
+}
+
+// A touch or a button press stops an automatic update, which is tried again later.
+bool dashInterrupted() { return uxQueueMessagesWaiting(inputQueue) > 0; }
+
+// Joins Wi-Fi or goes through the iPhone, without stalling when neither is near.
+bool dashOnline(std::string& why) {
+  if (!relayAvailable()) {
+    const std::string ssid = netLoad().ssid;
+    std::vector<Network> seen;
+    std::string err;
+    bool here = false;
+    if (!ssid.empty() && netScan(seen, err)) {
+      for (const auto& n : seen) here = here || n.ssid == ssid;
+    }
+    if (!here) {
+      why = ssid.empty() ? "Set up Wi-Fi, or connect the iPhone." : "No Wi-Fi or iPhone nearby.";
+      return false;
+    }
+  }
+  return netConnect(why);
+}
+
+bool fetchBrief(std::string& why) {
+  const NetConfig net = netLoad();
+  if (net.store.empty()) {
+    why = "Set the store address in Settings.";
+    return false;
+  }
+  std::string body;
+  int status = 0;
+  if (!netGet(net.store + briefPath(dset.code, dset.morning), body, kMaxBriefBytes, status, why)) return false;
+  if (status != 200) {
+    why = status == 404 ? "No brief on the server for this code yet." : "Server answered " + std::to_string(status);
+    return false;
+  }
+  if (!openBrief(body, dset.code, brief, why)) return false;
+  writeSmallFile(kBriefFile, body);
+  return true;
+}
+
+bool fetchWeather(std::string& why) {
+  std::string body;
+  int status = 0;
+  if (!netGet(weatherUrl(dset), body, 8 * 1024, status, why)) return false;
+  if (status != 200 || !parseWeather(body, dset.fahrenheit, weather)) {
+    why = "The weather service did not answer.";
+    return false;
+  }
+  writeSmallFile(kWeatherFile, (dset.fahrenheit ? "F" : "C") + body);
+  return true;
+}
+
+// Fetches what the home screen shows. `manual` cannot be interrupted by a tap.
+void refreshDashboard(bool manual) {
+  if (!dashConfigured()) return;
+  dashTriedAt = millis();
+  dashUpdating = true;
+  dashProblem.clear();
+  redraw();
+  drawIfDirty();
+  if (!manual) relayCancelled = dashInterrupted;
+  std::string why, problem;
+  if (dashOnline(why)) {
+    if (!dset.code.empty() && !fetchBrief(why)) problem = why;
+    why.clear();
+    if (dset.hasTown() && problem != "cancelled" && !fetchWeather(why) && problem.empty()) problem = why;
+    netOff();
+  } else {
+    problem = why;
+  }
+  relayCancelled = homePressedWhileBusy;
+  dashUpdating = false;
+  if (problem == "cancelled" && !manual) dashPending = true;
+  else dashProblem = problem;
+  redraw();
+}
+
+void openDashSettings() {
+  setView(View::DashSettings);
+  sel = 0;
+}
+
+void askTown() {
+  typing = Typing::Town;
+  keyboard.start(dset.town, 60, false, "Find");
+  setView(View::Keyboard);
+}
+
+void findTown(const std::string& typed) {
+  if (typed.find_first_not_of(" ,") == std::string::npos) {
+    dset.town.clear();
+    dset.lat.clear();
+    dset.lon.clear();
+    dashSaveSettings(dset);
+    weather = Weather{};
+    SdMan.remove(kWeatherFile);
+    openDashSettings();
+    return;
+  }
+  showBusy("Weather", "Looking up your town...");
+  std::string why, body;
+  int status = 0;
+  bool ok = dashOnline(why);
+  if (ok) {
+    showRoute(why);
+    ok = netGet(geocodeUrl(typed), body, 16 * 1024, status, why);
+    if (ok) {
+      ok = status == 200 && parseGeocode(body, typed, dset.town, dset.lat, dset.lon);
+      if (!ok) why = "No town by that name was found.";
+    }
+    if (ok) {
+      dashSaveSettings(dset);
+      weather = Weather{};
+      fetchWeather(why);
+    }
+    netOff();
+  }
+  if (ok) dashProblem.clear();
+  copyDisplay(updateNote, ok ? ("Weather set to " + dset.town).c_str() : why.c_str(), sizeof updateNote);
+  setView(View::DashSettings);
+  sel = 1;
+  endBusy();
+}
+
+void cycleMorning() {
+  dset.morning += 30;
+  if (dset.morning > 9 * 60 || dset.morning < 5 * 60) dset.morning = 5 * 60;
+  dashSaveSettings(dset);
+  dashPending = !dset.code.empty();  // tells the server the new time
+  redraw();
+}
+
+void openApps() {
+  fromHome = false;
+  setView(View::Launcher);
+  sel = 0;
+}
+
+void openDetail(int widget) {
+  std::string title;
+  detailText = dashDetail(dashView(), widget, title);
+  pager.src = TextSource{};
+  pager.src.mem = detailText.c_str();
+  pager.src.memLen = detailText.size();
+  pager.total = detailText.size();
+  pager.saveProgress = false;
+  copyStr(pager.title, title.c_str(), kTitleLen);
+  pagerStart(0);
+  fromHome = true;
+  setView(View::Detail);
+}
+
+void keepReading() {
+  refreshBooks();
+  for (int i = 0; i < bookCount; ++i) {
+    if (strcmp(bookNames[i], lastBook)) continue;
+    openBook(i);
+    fromHome = true;
+    return;
+  }
+  redraw();
+}
+
+// Index order matches renderHome(): the cards, Apps, Keep reading, the date.
+void activateHome(int i) {
+  const int cards = static_cast<int>(dashShown.cards.size());
+  if (i < cards) openDetail(dashShown.cards[i].widget);
+  else if (i == cards) openApps();
+  else if (i == cards + 1) keepReading();
+  else if (dashConfigured()) refreshDashboard(/*manual=*/true);
+  else openDashSettings();
+}
+
 // ---------- Wi-Fi setup ----------
 
 void scanWifi() {
@@ -996,6 +1280,7 @@ void editStore() {
 
 void submitKeyboard() {
   const std::string text = keyboard.text();
+  if (typing == Typing::Town) return findTown(text);
   if (typing == Typing::WifiPassword) {
     if (text.size() >= 8) return joinWifi(wifiTarget, text);  // WPA needs at least 8
     tooShort = true;
@@ -1082,14 +1367,29 @@ void goBack() {
       listTop = menuReturnTop;
       checkOpenApp();
       return;
+    case View::Detail:
+      setView(View::Home);
+      return;
     case View::Book: {
+      if (fromHome) {
+        fromHome = false;
+        setView(View::Home);
+        return;
+      }
       const int book = sel;
       setView(View::Books);
       sel = book < bookCount ? book : 0;
       return;
     }
-    case View::Launcher:
+    case View::Home:
     case View::Off: return;
+    case View::Launcher:
+      setView(View::Home);
+      return;
+    case View::DashSettings:
+      setView(View::Settings);
+      sel = 5;
+      return;
     case View::App:
       if (lua.back()) {
         afterLua();
@@ -1099,6 +1399,7 @@ void goBack() {
       }
       return;
     case View::Keyboard:
+      if (typing == Typing::Town) return openDashSettings();
       if (typing == Typing::WifiPassword) {
         setView(View::Wifi);
         sel = 0;
@@ -1119,8 +1420,10 @@ void goBack() {
 }
 
 void goHome() {
-  if (view == View::Launcher) return;
-  setView(View::Launcher);
+  if (view == View::Home) return;
+  fromHome = false;
+  dashPage = 0;
+  setView(View::Home);
   sel = 0;
 }
 
@@ -1237,14 +1540,21 @@ void drawRemoved(UiApp::ScreenType& screen) {
   drawNotice(screen, kIconX, "App removed", "Press the home pad to go to the launcher.");
 }
 
+void renderHome(UiApp::ScreenType& screen) {
+  dashShown = drawDashboard(screen.target(), dashView(), dashPage);
+  dashPage = dashShown.page;
+  if (dashAsleep) return;
+  int i = 0;
+  for (const DashCard& c : dashShown.cards) screen.frame().hit(c.rect, ActionSelect, static_cast<int16_t>(i++));
+  screen.frame().hit(dashShown.apps, ActionSelect, static_cast<int16_t>(i));
+  if (dashShown.reading.width > 0) screen.frame().hit(dashShown.reading, ActionSelect, static_cast<int16_t>(i + 1));
+  screen.frame().hit(dashShown.header, ActionSelect, static_cast<int16_t>(i + 2));
+}
+
 void renderLauncher(UiApp::ScreenType& screen) {
-  text(screen, rect(kMargin, 8, 330, 48), "X4 Companion", FontTitle);
-  const bool linked = bleConnected();
-  const Rect dot = rect(kMargin + 2, 67, 14, 14);
-  if (linked) screen.target().fill(dot, Paint::solid(Color::Black), 7);
-  else screen.target().stroke(dot, Paint::solid(Color::Black), 2, 7);
-  text(screen, rect(kMargin + 26, 60, 300, 28), linked ? "Phone connected" : "Phone not connected", FontSmall);
-  drawBattery(screen, screenWidth() - kMargin, 34);
+  drawHeader(screen, "Apps", nullptr);
+  drawBattery(screen, screenWidth() - kMargin, 40);
+  if (bleConnected()) text(screen, rect(screenWidth() - 300, 26, 150, 28), "iPhone", FontSmall, TextAlign::Right);
 
   static Entry entries[kMaxEntries];
   const int n = buildLauncher(entries, kMaxEntries);
@@ -1448,16 +1758,40 @@ void renderSettings(UiApp::ScreenType& screen) {
   static char timeout[48];
   if (timeoutMinutes) snprintf(timeout, sizeof timeout, "sleep after %d minute%s", timeoutMinutes, timeoutMinutes == 1 ? "" : "s");
   else copyStr(timeout, "never sleep", sizeof timeout);
-  const Card cards[5] = {
+  const Card cards[6] = {
       {"Status", "firmware " COMPANION_VERSION ", battery, buttons", kIconActivity},
       {"Wi-Fi", wifi, kIconGauge},
       {"Store address", store, kIconList},
       {"Screen timeout", timeout, kIconPower},
       {"Firmware update", "check the store", kIconRotateCcw},
+      {"Dashboard", "brief and weather", kIconSun},
   };
-  drawCards(screen, 5, kHeaderHeight + 16, [&](int i) { return cards[i]; });
+  drawCards(screen, 6, kHeaderHeight + 16, [&](int i) { return cards[i]; });
   if (updateNote[0]) {
     text(screen, rect(kMargin, screenHeight() - 90, screenWidth() - 2 * kMargin, 56), updateNote, FontSmall,
+         TextAlign::Center, Color::Black, 2);
+  }
+}
+
+void renderDashSettings(UiApp::ScreenType& screen) {
+  drawHeader(screen, "Dashboard", nullptr);
+  static char when[48], town[64];
+  snprintf(when, sizeof when, "written at %d:%02d %s", (dset.morning / 60 + 11) % 12 + 1, dset.morning % 60,
+           dset.morning < 720 ? "AM" : "PM");
+  copyDisplay(town, dset.hasTown() ? dset.town.c_str() : "not set", sizeof town);
+  const Card cards[5] = {
+      {"Update now", dset.code.empty() ? "brief code: add it on the iPhone" : "brief code saved", kIconRotateCcw},
+      {"Weather town", town, kIconSun},
+      {"Morning brief", when, kIconFileText},
+      {"Temperature", dset.fahrenheit ? "Fahrenheit" : "Celsius", kIconGauge},
+      {"While asleep", dset.sleepShowsDash ? "show the dashboard" : "show a plain screen", kIconPower},
+  };
+  drawCards(screen, 5, kHeaderHeight + 16, [&](int i) { return cards[i]; });
+  const char* note = updateNote[0] ? updateNote : dashProblem.c_str();
+  if (*note) {
+    static char shown[120];
+    copyDisplay(shown, note, sizeof shown);
+    text(screen, rect(kMargin, screenHeight() - 90, screenWidth() - 2 * kMargin, 56), shown, FontSmall,
          TextAlign::Center, Color::Black, 2);
   }
 }
@@ -1495,10 +1829,12 @@ void renderWifi(UiApp::ScreenType& screen) {
 
 void renderKeyboard(UiApp::ScreenType& screen) {
   const bool wifi = typing == Typing::WifiPassword;
-  drawHeader(screen, wifi ? "Password" : "Store address", nullptr);
+  const bool town = typing == Typing::Town;
+  drawHeader(screen, wifi ? "Password" : town ? "Weather town" : "Store address", nullptr);
   static char name[40];
   copyDisplay(name, wifiTarget.c_str(), sizeof name);
-  text(screen, rect(20, 100, screenWidth() - 40, 40), wifi ? name : "For apps and updates", FontBody);
+  text(screen, rect(20, 100, screenWidth() - 40, 40), wifi ? name : town ? "Which town?" : "For apps and updates", FontBody);
+  if (town) text(screen, rect(20, 138, screenWidth() - 40, 28), "Or: Austin, Texas", FontSmall);
   if (wifi) text(screen, rect(20, 138, screenWidth() - 40, 28), tooShort ? "Too short: at least 8 characters" : "At least 8 characters",
                      FontSmall);
   keyboard.draw(screen.target());
@@ -1543,8 +1879,11 @@ void screenFn(UiApp::ScreenType& screen, void*) {
     case View::DeleteApp: renderDeleteApp(screen); break;
     case View::App: renderApp(screen); break;
     case View::Launcher: renderLauncher(screen); break;
+    case View::Home: renderHome(screen); break;
+    case View::DashSettings: renderDashSettings(screen); break;
     case View::Books: renderBooks(screen); break;
     case View::Book:
+    case View::Detail:
     case View::AppText: renderPager(screen); break;
     case View::AppList: renderAppList(screen); break;
     case View::AppStatus: renderAppStatus(screen); break;
@@ -1565,8 +1904,9 @@ constexpr int kFullEvery = 10;
 void drawIfDirty() {
   if (!dirty) return;
   dirty = false;
-  const bool wholePage = !busyTitle && (viewChanged || view == View::Book || view == View::AppText);
-  const bool full = wholePage && fastRefreshes >= kFullEvery;
+  const bool wholePage = !busyTitle && (viewChanged || view == View::Book || view == View::AppText || view == View::Detail);
+  const bool full = forceFull || (wholePage && fastRefreshes >= kFullEvery);
+  forceFull = false;
   app->invalidate(full ? freeink::ui::RefreshHint::Full : freeink::ui::RefreshHint::Fast);
   app->render();
   if (appOpen) lua.takeRedraw();  // a redraw asked for while drawing would never end
@@ -1599,6 +1939,21 @@ void holdLatchForSleep() {
   gpio_hold_en(g);
 }
 
+// E-ink keeps its picture, so this is what the X4 shows while it sleeps. False if
+// there is nothing chosen to put there.
+bool drawSleepDashboard() {
+  if (!dset.sleepShowsDash || (!brief.valid && !weather.valid)) return false;
+  if (appOpen) leaveApp();
+  busyTitle = nullptr;
+  dashAsleep = true;
+  dashUpdating = false;
+  dashPage = 0;
+  setView(View::Home);
+  forceFull = true;  // it stays up for hours, so no ghosting
+  drawIfDirty();
+  return true;
+}
+
 // Deep sleep until the power button is pressed again. Does not return.
 [[noreturn]] void enterSleep(bool keepLatch) {
   markRunningFirmwareGood();  // waking from sleep must not count as a failed start
@@ -1628,8 +1983,19 @@ bool idleAsleep = false;
 [[noreturn]] void idleSleep() {
   idleAsleep = true;
   if (appOpen) leaveApp();  // lets the app save and tells the phone
-  setView(View::Off);
-  drawIfDirty();
+  if (!drawSleepDashboard()) {
+    setView(View::Off);
+    drawIfDirty();
+  }
+  enterSleep(/*keepLatch=*/true);
+}
+
+[[noreturn]] void buttonSleep() {
+  if (!drawSleepDashboard() && !dset.sleepShowsDash) {
+    idleAsleep = true;  // a plain screen was asked for, so nothing private stays up
+    setView(View::Off);
+    drawIfDirty();
+  }
   enterSleep(/*keepLatch=*/true);
 }
 
@@ -1670,6 +2036,7 @@ void longPress(float nx, float ny) {
 // Opens or runs row `i` of the current list.
 void activate(int i) {
   if (i < 0 || i >= currentListCount()) return;
+  if (view == View::Home) return activateHome(i);  // nothing is highlighted here
   if (sel != i) {
     sel = i;
     redraw();
@@ -1708,6 +2075,34 @@ void activate(int i) {
         cycleTimeout();
       } else if (i == 4) {
         openUpdate();
+      } else if (i == 5) {
+        openDashSettings();
+      }
+      break;
+    case View::DashSettings:
+      updateNote[0] = '\0';
+      if (i == 0) {
+        if (!dashConfigured()) {
+          copyStr(updateNote, "Set a town, or add your brief code on the iPhone", sizeof updateNote);
+          redraw();
+          break;
+        }
+        dashPage = 0;
+        setView(View::Home);
+        refreshDashboard(/*manual=*/true);
+      } else if (i == 1) {
+        askTown();
+      } else if (i == 2) {
+        cycleMorning();
+      } else if (i == 3) {
+        dset.fahrenheit = !dset.fahrenheit;
+        dashSaveSettings(dset);
+        dashPending = dset.hasTown();
+        redraw();
+      } else if (i == 4) {
+        dset.sleepShowsDash = !dset.sleepShowsDash;
+        dashSaveSettings(dset);
+        redraw();
       }
       break;
     case View::Update:
@@ -1733,7 +2128,15 @@ void move(int delta) {
       afterLua();
       return;
     case View::Light: adjustLight(delta * 10); return;
+    case View::Home: {
+      const int page = dashPage + delta;
+      if (page < 0 || page >= dashShown.pages) return;
+      dashPage = page;
+      setView(View::Home);  // a whole new page, like in a book
+      return;
+    }
     case View::Book:
+    case View::Detail:
     case View::AppText:
       if (delta < 0) pagerPrev();
       else pagerNext();
@@ -1755,7 +2158,7 @@ void move(int delta) {
 
 void handleTap(float nx, float ny) {
   const freeink::ui::Point p = freeink::ui::touchToLogical(app->device(), nx, ny);
-  if (view != View::Launcher && p.y < kHeaderHeight && p.x < screenWidth() / 3) {
+  if (view != View::Home && p.y < kHeaderHeight && p.x < screenWidth() / 3) {
     goBack();  // the header arrow
   } else if (view == View::Keyboard) {
     const auto result = keyboard.tap(p.x, p.y);
@@ -1764,7 +2167,7 @@ void handleTap(float nx, float ny) {
   } else if (view == View::App) {
     lua.tap(p.x, p.y);
     afterLua();
-  } else if (view == View::Book || view == View::AppText) {
+  } else if (view == View::Book || view == View::AppText || view == View::Detail) {
     if (p.x < screenWidth() / 2) pagerPrev();
     else pagerNext();
   } else {
@@ -1777,14 +2180,14 @@ void handleTap(float nx, float ny) {
 }
 
 void handleInput(const InputEvent& ev) {
-  lastActivityMs = millis();
+  lastActivityMs = lastInputMs = millis();
   // Made while another screen was still showing, so not meant for this one.
   const bool stale = viewChanged || static_cast<int32_t>(ev.at - viewShownAt) < 0;
   switch (ev.type) {
     case Input::Home: goHome(); break;
     case Input::PowerHold: openPowerMenu(); break;
     case Input::PowerClick:
-      if (view != View::PowerMenu) enterSleep(/*keepLatch=*/true);
+      if (view != View::PowerMenu) buttonSleep();
       if (!stale) activate(sel);
       break;
     case Input::Left: if (!stale) move(-1); break;
@@ -1799,7 +2202,7 @@ void handleInput(const InputEvent& ev) {
 
 // The phone connected or disconnected.
 void linkChanged() {
-  if (view == View::Launcher || view == View::SysStatus) redraw();
+  if (view == View::Home || view == View::Launcher || view == View::SysStatus) redraw();
   if (appOpen) {
     if (bleConnected()) sendAppEvent("app_open", lua.info());
     lua.phone(bleConnected());
@@ -1839,6 +2242,8 @@ void handleIncoming() {
       afterLua();
     }
     if (r.wantHello) {
+      // The phone's ping says it can fetch for us; an update that failed can run now.
+      if (relayAvailable() && !dashProblem.empty()) dashPending = true;
       sendHello();
       // The phone asks once it is listening, so it cannot have missed this.
       if (appOpen) sendAppEvent("app_open", lua.info());
@@ -1849,11 +2254,25 @@ void handleIncoming() {
     if (r.hasRun) openInstalled(r.runId);
     if (r.wantOta) openUpdate();
     if (r.netChanged && (view == View::Settings || view == View::SysStatus)) redraw();
+    if (r.dashChanged) {
+      const DashSettings before = dset;
+      dset = dashLoadSettings();
+      if (dset.code != before.code) {
+        brief = Brief{};
+        SdMan.remove(kBriefFile);
+      }
+      if (dset.town != before.town || dset.lat != before.lat || dset.lon != before.lon) weather = Weather{};
+      if (dset.code != before.code || dset.town != before.town || dset.lat != before.lat || dset.lon != before.lon) {
+        dashProblem.clear();
+        dashPending = dashConfigured();
+        if (view == View::Home || view == View::DashSettings) redraw();
+      }
+    }
     if (r.netTest) testWifi();
     if (r.filesChanged) {
       refreshBooks();
       if (view == View::Books && sel >= bookCount) sel = 0;
-      if (view == View::Launcher || view == View::Books || view == View::SysStatus) redraw();
+      if (view == View::Home || view == View::Launcher || view == View::Books || view == View::SysStatus) redraw();
     }
   }
 }
@@ -1896,6 +2315,15 @@ void setup() {
       p.end();
     }
   }
+  {
+    Preferences p;
+    if (p.begin("x4", true)) {
+      copyStr(lastBook, p.getString("lastbook", "").c_str(), kBookLen);
+      p.end();
+    }
+  }
+  loadDashCache();                  // yesterday's screen at once, then fetch
+  dashPending = dashConfigured();
   lastActivityMs = millis();
 
   static freeink::ui::DisplayTarget target(display.getFrameBuffer(), display.getDisplayWidth(),
@@ -1934,7 +2362,7 @@ void loop() {
   }
   handleIncoming();
 
-  if ((view == View::Launcher || view == View::SysStatus) && millis() - lastBatteryMs > 30000) {
+  if ((view == View::Home || view == View::Launcher || view == View::SysStatus) && millis() - lastBatteryMs > 30000) {
     const int before = batteryPct;
     refreshBattery();
     if (batteryPct != before) redraw();
@@ -1950,6 +2378,13 @@ void loop() {
   while (xQueueReceive(inputQueue, &ev, 0) == pdTRUE) handleInput(ev);
 
   drawIfDirty();
+  if (view == View::Home && !busyTitle && dashConfigured()) {
+    if (millis() - dashTriedAt > kDashEveryMs && dashTriedAt) dashPending = true;
+    if (dashPending && (relayAvailable() || millis() > kPhoneWaitMs) && millis() - lastInputMs > kQuietMs) {
+      dashPending = false;
+      refreshDashboard(/*manual=*/false);
+    }
+  }
   if (timeoutMinutes && millis() - lastActivityMs > static_cast<uint32_t>(timeoutMinutes) * 60000u) idleSleep();
   delay(10);
 }

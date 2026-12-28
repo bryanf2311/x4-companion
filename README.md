@@ -1,4 +1,12 @@
-# X4 Companion (v0.3.8)
+# X4 Companion (v0.4.0)
+
+The X4 starts on a **dashboard**: the date, a one-line headline, the weather and your morning
+brief, with **Apps** and **Keep reading** below. Tap a card for the full text, Left / Right
+for more pages. It updates when you wake it, and stays on screen while it sleeps.
+
+- **Weather:** set a town under Settings, Dashboard on the X4, or in the iPhone app.
+- **Morning brief:** enter your 20-letter code once in the iPhone app, under Dashboard. How the
+  brief is made and how other agents add cards: [brief/AGENTS.md](brief/AGENTS.md).
 
 An open companion OS for the Xteink X4 Pro (e-ink). The iPhone is the brain:
 it pushes apps, AI channel status and books to the X4 over Bluetooth Low Energy.

@@ -22,6 +22,8 @@
     <true/>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>Connects to your X4 Pro to send it apps and books.</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>Finds your town for the weather on your X4. Only an approximate position is used.</string>
     <key>UIBackgroundModes</key>
     <array>
         <string>bluetooth-central</string>

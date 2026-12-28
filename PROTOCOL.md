@@ -66,6 +66,13 @@ The iPhone app turns EPUB files into plain text before sending. Books are stored
 
 Names may contain only letters, digits, `.`, `-` and `_`.
 
+### `dash`: home screen settings
+`{"t":"dash","time":1798416000,"offset":-21600,"code":"...","town":{"name":"Austin, TX","lat":30.27,"lon":-97.74}}`.
+Every field is optional. `code` is the 20-letter brief code (`""` removes it and the brief);
+`time` is Unix seconds and `offset` the time zone in seconds east of UTC. Needs firmware 0.4.0.
+The `hello` event also carries `town`, `code` (whether one is saved) and `brief` (when the
+shown brief was written).
+
 ## Device to phone
 
 ### `hello` (event)

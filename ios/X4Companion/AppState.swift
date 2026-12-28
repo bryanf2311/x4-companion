@@ -86,6 +86,7 @@ final class AppState: ObservableObject {
             relay.finish()
         case .hello(let hello):
             note("X4: \(hello.summary)")
+            Task { await syncDashboard() }
             let saved = UserDefaults.standard.string(forKey: StoreClient.urlKey) ?? ""
             if saved.isEmpty && !hello.store.isEmpty {
                 UserDefaults.standard.set(hello.store, forKey: StoreClient.urlKey)
@@ -104,6 +105,21 @@ final class AppState: ObservableObject {
             host.message(id: id, json: json)
         case .wifiState(_, let message):
             note("X4 Wi-Fi: \(message)")
+        }
+    }
+
+    // MARK: - Dashboard
+
+    /// Gives a connected X4 the time, the brief code and a town chosen here.
+    func syncDashboard() async {
+        guard ble.isReady, let fw = ble.hello?.fw,
+              fw.compare("0.4.0", options: .numeric) != .orderedAscending else { return }
+        let message = DashStore.message()
+        let reply = await ble.request(message)
+        if reply.ok {
+            DashStore.delivered(message)
+        } else {
+            note("Dashboard was not sent: \(reply.text)")
         }
     }
 

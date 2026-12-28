@@ -16,6 +16,7 @@ inline int xQueueSend(QueueHandle_t q, const void* p, int) {
   q->q.emplace_back(b, b + q->size);
   return 1;
 }
+inline unsigned uxQueueMessagesWaiting(QueueHandle_t q) { std::lock_guard<std::mutex> g(q->m); return q->q.size(); }
 inline int xQueueReceive(QueueHandle_t q, void* p, int) {
   std::lock_guard<std::mutex> l(q->m);
   if (q->q.empty()) return 0;

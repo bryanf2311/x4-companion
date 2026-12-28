@@ -19,8 +19,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.x4companion   # must be unique to you
         PRODUCT_NAME: X4Companion
-        MARKETING_VERSION: "0.3.8"
-        CURRENT_PROJECT_VERSION: "8"
+        MARKETING_VERSION: "0.4.0"
+        CURRENT_PROJECT_VERSION: "9"
         DEVELOPMENT_TEAM: ""                                  # your Apple Team ID
         INFOPLIST_FILE: X4Companion/Info.plist
         GENERATE_INFOPLIST_FILE: NO

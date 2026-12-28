@@ -14,6 +14,8 @@ int gMarkedValid = 0;
 
 // ---- network stub: the "store" is a folder on this computer ----
 std::string gStoreDir;
+std::string gToday;
+std::vector<std::string> gAsked;
 companion::NetConfig gNet{"", "", "https://store.test"};
 namespace companion {
 const char* bleStateText() { return "secured"; }
@@ -33,7 +35,8 @@ bool netJoin(const std::string& ssid, const std::string& pass, std::string& m) {
 }
 bool netConnect(std::string& m) { return netJoin(gNet.ssid, gNet.pass, m); }
 void netOff() {}
-static bool fetch(const std::string& url, std::string& body) {
+static bool fetch(const std::string& full, std::string& body) {
+  const std::string url = full.substr(0, full.find('?'));
   if (url.rfind("https://store.test/", 0) != 0) return false;
   std::ifstream f(gStoreDir + url.substr(18), std::ios::binary);
   if (!f) return false;
@@ -42,6 +45,22 @@ static bool fetch(const std::string& url, std::string& body) {
 }
 bool netGet(const std::string& url, std::string& body, size_t max, int& status, std::string& err) {
   if (url == "https://letsencrypt.org/robots.txt") { status = 200; body = "User-agent: *"; return true; }
+  gAsked.push_back(url);
+  if (url.rfind("https://api.open-meteo.com/", 0) == 0) {
+    const bool f = url.find("fahrenheit") != std::string::npos;
+    status = 200;
+    body = std::string("{\"current\":{\"temperature_2m\":") + (f ? "71.6" : "22.0") + ",\"weather_code\":2},\"daily\":{\"time\":[\"" + gToday +
+           "\"],\"temperature_2m_max\":[" + (f ? "81" : "27") + "],\"temperature_2m_min\":[" + (f ? "64" : "18") +
+           "],\"precipitation_probability_max\":[20]}}";
+    return true;
+  }
+  if (url.rfind("https://geocoding-api.open-meteo.com/", 0) == 0) {
+    status = 200;
+    body = url.find("name=Austin") != std::string::npos
+               ? R"({"results":[{"name":"Austin","latitude":43.67,"longitude":-92.97,"admin1":"Minnesota","country":"United States","country_code":"US"},{"name":"Austin","latitude":30.267,"longitude":-97.743,"admin1":"Texas","country":"United States","country_code":"US"}]})"
+               : "{}";
+    return true;
+  }
   if (!fetch(url, body)) { status = 404; return true; }
   status = 200;
   if (body.size() > max) { err = "too large"; return false; }
@@ -135,6 +154,8 @@ void swipe(int x0, int x1, int y) {
 void phone(const std::string& s) { std::lock_guard<std::mutex> g(bleM); toDevice.push_back(s); }
 int rowY(int i, int top) { return top + i * (kRowHeight + kRowGap) + 30; }
 constexpr int kL = 108, kS = kHeaderHeight + 16;
+// From anywhere: the dashboard, then its Apps button.
+void apps() { home(); run(100); tap(100, 748); run(120); }
 template <typename F> std::string exitOf(F&& f) { try { f(); } catch (const Exit& e) { return e.why; } return "none"; }
 
 int main(int, char** argv) {
@@ -156,11 +177,16 @@ int main(int, char** argv) {
   setup();
   run(100);
   check(display.fulls == 1, "first paint is a full refresh");
+  check(view == View::Home, "starts on the dashboard");
+  shot("00-home-first-start");
+  step("the Apps button opens the apps", View::Launcher, [] { tap(100, 748); });
   shot("01-launcher");
 
   step("Right moves the selection", View::Launcher, [] { press(7); });
   step("Left moves it back", View::Launcher, [] { press(0); });
-  step("Home on the launcher does nothing", View::Launcher, [] { home(); }, false);
+  step("Home leaves Apps", View::Home, [] { home(); });
+  step("Home on the dashboard does nothing", View::Home, [] { home(); }, false);
+  step("Apps again", View::Launcher, [] { tap(100, 748); });
   step("tap opens Books", View::Books, [] { tap(200, rowY(0, kL)); });
   shot("02-books");
   for (int i = 0; i < 9; ++i) press(7);
@@ -169,8 +195,8 @@ int main(int, char** argv) {
   shot("03-books-scrolled");
   step("swipe right goes back", View::Launcher, [] { swipe(80, 380, 400); });
   step("tap opens Books again", View::Books, [] { tap(200, rowY(0, kL)); });
-  step("Home goes to the launcher", View::Launcher, [] { home(); });
-  tap(200, rowY(0, kL)); run(100);
+  step("Home goes to the dashboard", View::Home, [] { home(); });
+  apps(); tap(200, rowY(0, kL)); run(100);
   step("tap opens a book", View::Book, [] { tap(200, rowY(0, kS)); });
   shot("04-book");
   step("Right turns the page", View::Book, [] { press(7); });
@@ -208,7 +234,8 @@ int main(int, char** argv) {
   for (int i = 0; i < 8; ++i) { pagerPrev(); }
   check(pager.starts[0] == 0, "can page back to the beginning");
   step("header arrow goes back", View::Books, [] { tap(30, 40); });
-  step("Home goes to the launcher", View::Launcher, [] { home(); });
+  step("Home goes to the dashboard", View::Home, [] { home(); });
+  apps();
 
   step("tap opens Settings", View::Settings, [] { tap(200, rowY(3, kL)); });
   shot("06-settings");
@@ -218,7 +245,8 @@ int main(int, char** argv) {
   step("Left shows on Status", View::SysStatus, [] { press(0); });
   step("Right shows on Status", View::SysStatus, [] { press(7); });
   check(leftPresses == l + 1 && rightPresses == r + 1, "counters went up");
-  step("Home leaves Status", View::Launcher, [] { home(); });
+  step("Home leaves Status", View::Home, [] { home(); });
+  apps();
 
   step("tap opens Light", View::Light, [] { tap(200, rowY(2, kL)); });
   step("Right is brighter", View::Light, [] { press(7); });
@@ -236,7 +264,8 @@ int main(int, char** argv) {
   step("Right moves in the menu", View::PowerMenu, [] { press(7); press(7); });
   step("power click on Cancel closes it", View::Launcher, [] { press(3); });
   step("holding power again", View::PowerMenu, [] { press(3, 900); });
-  step("Home closes the menu", View::Launcher, [] { home(); });
+  step("Home closes the menu", View::Home, [] { home(); });
+  apps();
   step("holding power again", View::PowerMenu, [] { press(3, 900); });
   step("tap Cancel", View::Launcher, [] { tap(200, rowY(2, kS)); });
 
@@ -260,7 +289,8 @@ int main(int, char** argv) {
   step("chat removed behind the menu, then Cancel", View::Launcher, [] { phone(R"({"t":"rm","id":"chat"})"); run(50); tap(200, rowY(2, kS)); });
   step("status app opens", View::AppStatus, [] { phone(R"({"t":"open","id":"build"})"); });
   shot("12-status-app");
-  step("Home", View::Launcher, [] { home(); });
+  step("Home", View::Home, [] { home(); });
+  apps();
 
   const int before = display.refreshes;
   phone(R"({"t":"file","op":"begin","name":"new.txt","size":60})");
@@ -275,12 +305,12 @@ int main(int, char** argv) {
   std::thread twice([] { place(200, rowY(0, kL)); for (int i = 0; i < 2; ++i) { gTouch.down = true; delay(40); gTouch.down = false; delay(60); } });
   run(900); twice.join();
   check(view == View::Books, "a double tap opens one screen only");
-  home(); run(100);
+  apps();
 
   // ---- store ----
   gNet.ssid = "HomeNet"; gNet.pass = companion::gAirPass;
   linkUp = true; connectFlag = true; run(100);
-  home(); run(100);
+  apps();
   step("Store lists the catalog", View::Store, [] { tap(200, rowY(1, kL)); });
   check(catalogCount >= 1 && !strcmp(catalog[0].id, "hello") && !strcmp(catalogState(catalog[0]), "Install"),
         "Hello World is offered");
@@ -317,7 +347,8 @@ int main(int, char** argv) {
     check(d.find("\"greeting\":2") != std::string::npos && d.find("\"opens\":1") != std::string::npos, "app data was saved"); }
   shot("20-launcher-with-app");
   step("installed app opens from the launcher", View::App, [] { tap(200, rowY(4, kL)); });
-  step("Home leaves it", View::Launcher, [] { home(); });
+  step("Home leaves it", View::Home, [] { home(); });
+  apps();
   step("phone runs it", View::App, [] { phone(R"({"t":"run","id":"hello"})"); });
   step("phone uninstalls it while open", View::Launcher, [] { phone(R"({"t":"uninstall","id":"hello"})"); });
   check(installedCount == 0, "app is gone");
@@ -348,7 +379,7 @@ int main(int, char** argv) {
   check(installedCount == 1, "bundle pushed over Bluetooth installs");
 
   // ---- deleting an installed app ----
-  home(); run(100);
+  apps();
   static const auto hold = [](int x, int y) { place(x, y); gTouch.down = true; run(900); gTouch.down = false; run(80); };
   step("long press on a built-in does nothing", View::Launcher, [] { hold(200, rowY(0, kL)); }, false);
   step("long press on an app asks", View::DeleteApp, [] { hold(200, rowY(4, kL)); });
@@ -437,7 +468,7 @@ int main(int, char** argv) {
 
   // ---- settings and update ----
   gNet.ssid.clear(); gNet.pass.clear(); companion::gJoins = 0;
-  home(); run(100);
+  apps();
   step("Settings", View::Settings, [] { tap(200, rowY(3, kL)); });
   // Taps a key by its label, switching layers as a person would.
   static const auto key = [](const std::string& label) {
@@ -538,7 +569,153 @@ int main(int, char** argv) {
   lastActivityMs = millis() - 3600000;
   setView(View::Launcher); redraw();
   check(exitOf([] { run(400); }) == "none", "Never means never");
+  // ---- dashboard ----
+  {
+    const time_t local = time(nullptr) - 6 * 3600;
+    struct tm tm{};
+    gmtime_r(&local, &tm);
+    char day[16];
+    strftime(day, sizeof day, "%Y-%m-%d", &tm);
+    gToday = day;
+  }
+  setenv("X4_BRIEF_DIR", (outDir + "/brief-private").c_str(), 1);
+  std::filesystem::create_directories(outDir + "/brief-private");
+  { std::ofstream(outDir + "/brief-private/code") << "abcdefghjkmnpqrstuvw"; }
+  static const auto server = [](const std::string& args) {
+    return std::system(("python3 ../../brief/x4brief.py " + args + " > /dev/null").c_str()) == 0;
+  };
+  static const auto widget = [](const char* id, const std::string& json) {
+    std::ofstream(outDir + "/w.json") << json;
+    return server(std::string("set ") + id + " " + outDir + "/w.json");
+  };
+  check(widget("agenda", R"({"type":"list","title":"Today","rows":[{"l":"9:00 AM","t":"Team standup"},{"l":"11:30 AM","t":"Dentist, Dr. Alvarez"},{"l":"2:00 PM","t":"Quarterly review with the infrastructure group"},{"l":"6:00 PM","t":"Gym"}]})") &&
+        widget("tasks", R"({"type":"list","title":"To do","check":true,"more":9,"rows":[{"t":"Call the dentist back"},{"t":"Send the invoice to the café"},{"t":"Renew the domain before Friday"},{"t":"Review the parser pull request"}]})") &&
+        widget("brief", R"({"type":"text","title":"Briefing","text":"Yesterday was mostly the reader: the dashboard plan is settled, weather now comes straight from the device, and the brief code lives on the iPhone.","detail":"The dashboard plan is settled.\n\nWeather comes straight from the device."})") &&
+        server("headline \"Two meetings before noon. Call the dentist, it is overdue.\"") && server("build"),
+        "the server tool builds a brief");
+
+  linkUp = false;
+  dset = DashSettings{}; dashSaveSettings(dset); brief = Brief{}; weather = Weather{};
+  gNet.ssid = "HomeNet"; gNet.pass = companion::gAirPass;
+  home(); run(100);
+  shot("33-home-empty");
+  gAsked.clear();
+  phone("{\"t\":\"dash\",\"code\":\"abcde fghjk mnpqr stuvw\",\"town\":{\"name\":\"Austin, Texas\",\"lat\":30.267,\"lon\":-97.743},\"time\":" +
+        std::to_string(time(nullptr)) + ",\"offset\":-21600}");
+  lastInputMs = millis() - 5000;
+  run(1500);
+  check(brief.valid && brief.widgets.size() == 3, "brief fetched and decrypted");
+  check(weather.valid && weather.temp == 72, "weather fetched");
+  check(!gAsked.empty() && gAsked[0].find("?at=0600") != std::string::npos, "the chosen time goes with the request");
+  check(dashProblem.empty(), dashProblem.empty() ? "no problem reported" : dashProblem.c_str());
+  shot("30-home");
+  check(dashShown.pages == 2, "two pages");
+  step("Right shows the next page", View::Home, [] { press(7); });
+  shot("31-home-page-2");
+  step("Right on the last page does nothing", View::Home, [] { press(7); }, false);
+  step("Left goes back a page", View::Home, [] { press(0); });
+  step("tapping the weather opens it", View::Detail, [] { tap(200, dashShown.cards[0].rect.y + 40); });
+  shot("34-weather");
+  step("swipe back to the dashboard", View::Home, [] { swipe(80, 380, 400); });
+  step("tapping a card opens it", View::Detail, [] { tap(200, dashShown.cards[1].rect.y + 40); });
+  shot("32-detail");
+  step("header arrow to the dashboard", View::Home, [] { tap(30, 40); });
+  step("Keep reading opens the last book", View::Book, [] { tap(350, 748); });
+  step("and back goes to the dashboard", View::Home, [] { swipe(80, 380, 400); });
+  step("Apps then back returns", View::Launcher, [] { tap(100, 748); });
+  step("swipe on Apps goes home", View::Home, [] { swipe(80, 380, 400); });
+
+  // The cache is what appears straight after waking.
+  brief = Brief{}; weather = Weather{};
+  loadDashCache();
+  check(brief.valid && weather.valid, "brief and weather come back from the SD card");
+
+  // Failures keep what was there.
+  dset.code = "zzzzzzzzzzzzzzzzzzzz";
+  refreshDashboard(true); run(100);
+  check(brief.valid && dashProblem.find("No brief") == 0, "unknown code keeps the old brief and says so");
+  dset = dashLoadSettings();
+  {
+    std::string why;
+    Brief other;
+    const std::string blob = readSmallFile(kBriefFile, kMaxBriefBytes);
+    check(!openBrief(blob, "zzzzzzzzzzzzzzzzzzzz", other, why) && why == "The brief code does not match", "wrong code is refused");
+    std::string bad = blob; bad.back() ^= 1;
+    check(!openBrief(bad, dset.code, other, why), "a changed file is refused");
+    check(!parseBrief("{\"v\":1,", other) && parseBrief("{\"v\":1}", other) && other.widgets.empty(), "broken JSON is refused");
+  }
+  gNet.ssid = "Elsewhere";
+  const int joins = companion::gJoins;
+  refreshDashboard(true); run(100);
+  check(companion::gJoins == joins && dashProblem == "No Wi-Fi or iPhone nearby.", "away from Wi-Fi it does not try to join");
+  shot("35-home-offline");
+  gNet.ssid = "HomeNet";
+  refreshDashboard(true); run(100);
+  check(dashProblem.empty(), "recovers");
+
+  // Settings.
+  apps();
+  step("Settings", View::Settings, [] { tap(200, rowY(3, kL)); });
+  step("Dashboard settings", View::DashSettings, [] { tap(200, rowY(5, kS)); });
+  shot("36-dash-settings");
+  step("morning time moves on", View::DashSettings, [] { tap(200, rowY(2, kS)); });
+  check(dset.morning == 390 && dashLoadSettings().morning == 390, "6:30 and saved");
+  step("Celsius", View::DashSettings, [] { tap(200, rowY(3, kS)); });
+  check(!dset.fahrenheit, "switched");
+  step("town opens the keyboard", View::Keyboard, [] { tap(200, rowY(1, kS)); });
+  for (int i = 0; i < 20; ++i) key("Del");
+  check(type("Austin, Texas"), "a town can be typed");
+  shot("37-town");
+  step("Find", View::DashSettings, [] { key("Find"); });
+  check(dset.lat == "30.27" && dset.town == "Austin, Texas", "picks the region asked for");
+  check(weather.valid && !weather.fahrenheit && weather.temp == 22, "weather in Celsius");
+  step("unknown town", View::Keyboard, [] { tap(200, rowY(1, kS)); });
+  for (int i = 0; i < 20; ++i) key("Del");
+  type("Zzz");
+  step("says so", View::DashSettings, [] { key("Find"); });
+  check(dset.town == "Austin, Texas" && strstr(updateNote, "No town"), "and keeps the old one");
+  step("Update now", View::Home, [] { tap(200, rowY(0, kS)); });
+  step("Home", View::Home, [] { home(); }, false);
+
+  // The iPhone connects late: the update that failed runs when it says hello.
+  linkUp = false; companion::relaySetCapable(false);
+  gNet.ssid = "Elsewhere";
+  refreshDashboard(true); run(100);
+  check(!dashProblem.empty(), "no way online yet");
+  dashPending = false;
+  gNet.ssid = "HomeNet";
+  linkUp = true; connectFlag = true; phone(R"({"t":"ping","relay":true})");
+  lastInputMs = millis() - 5000; run(1500);
+  check(dashProblem.empty(), "updates once the iPhone says hello");
+  companion::relaySetCapable(false);
+
+  // Sleeping.
+  linkUp = false;
+  timeoutMinutes = 1;
+  lastActivityMs = millis() - 61000;
+  check(exitOf([] { run(400); }) == "sleep" && dashAsleep, "idle sleep leaves the dashboard up");
+  xSemaphoreGive(i2cLock);
+  shot("38-asleep-dashboard");
+  dashAsleep = false; idleAsleep = false; lastActivityMs = millis();
+  setView(View::Launcher); redraw(); run(100);
+  check(exitOf([] { press(3); run(200); }) == "sleep" && view == View::Home && dashAsleep, "power click does too");
+  xSemaphoreGive(i2cLock);
+  dashAsleep = false; lastActivityMs = millis();
+  dset.sleepShowsDash = false;
+  setView(View::Home); redraw(); run(100);
+  check(exitOf([] { press(3); run(200); }) == "sleep" && view == View::Off, "a plain screen when asked");
+  xSemaphoreGive(i2cLock);
+  shot("39-asleep-plain");
+  idleAsleep = false; dset.sleepShowsDash = true;
+
+  // Forgetting the code removes the brief.
+  setView(View::Home); redraw(); run(100);
+  phone("{\"t\":\"dash\",\"code\":\"\"}");
+  run(200);
+  check(!brief.valid && dset.code.empty() && !std::filesystem::exists(gSdRoot + "/brief/today"), "code removed, brief gone");
+
   timeoutMinutes = 5; lastActivityMs = millis();
+  setView(View::Launcher); redraw(); run(100);
   check(exitOf([] { press(3, 900); run(100); press(3); run(200); }) == "restart", "menu: Restart restarts");
   check(exitOf([] { tap(200, rowY(1, kS)); run(200); }) == "off", "menu: Power off releases the power latch");
   shot("13-off");

@@ -11,6 +11,7 @@ struct DeviceHello {
     let wifi: String
     let store: String
     let apps: Int
+    let town: String
 
     var summary: String {
         "firmware \(fw) · boot reset: \(reset) · battery \(batt)% · SD \(sd ? "ok" : "missing") · \(books) books · \(apps) apps"
@@ -338,7 +339,8 @@ final class BLEClient: NSObject, ObservableObject {
                                     books: object["books"] as? Int ?? 0,
                                     wifi: object["wifi"] as? String ?? "",
                                     store: object["store"] as? String ?? "",
-                                    apps: object["apps"] as? Int ?? 0)
+                                    apps: object["apps"] as? Int ?? 0,
+                                    town: object["town"] as? String ?? "")
             hello = value
             problem = nil
             status = "Connected to \(Self.deviceName)"

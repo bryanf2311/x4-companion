@@ -4,6 +4,7 @@ import SwiftUI
 enum Route: Hashable {
     case app(String)
     case book(UUID)
+    case dashboard
 }
 
 struct ContentView: View {
@@ -53,6 +54,7 @@ extension View {
             switch route {
             case .app(let id): AppPage(id: id, ble: state.ble)
             case .book(let id): BookPage(id: id, library: state.library, ble: state.ble)
+            case .dashboard: DashboardPage(ble: state.ble)
             }
         }
     }

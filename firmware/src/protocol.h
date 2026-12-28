@@ -25,6 +25,7 @@ struct Result {
   bool netChanged = false;     // Wi-Fi or store settings were saved
   bool netTest = false;        // ... and there is a network to try
   bool wantOta = false;        // phone asked for the update screen
+  bool dashChanged = false;    // the phone sent the brief code, a town or the time
 };
 
 void handleLine(const Line& line, Result& r);

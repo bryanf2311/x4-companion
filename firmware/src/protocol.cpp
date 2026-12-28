@@ -1,14 +1,18 @@
 #include "protocol.h"
 
 #include <ArduinoJson.h>
+#include <Preferences.h>
 #include <SDCardManager.h>
 #include <mbedtls/base64.h>
+
+#include <sys/time.h>
 
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 
 #include "bundle.h"
+#include "dashboard.h"
 #include "net.h"
 #include "relay.h"
 #include "text.h"
@@ -255,6 +259,45 @@ void handleWifi(JsonDocument& doc, Result& r) {
   setOk(r);
 }
 
+// What the iPhone knows for the home screen. Every field is optional.
+void handleDash(JsonDocument& doc, Result& r) {
+  if (doc["time"].is<int64_t>() && doc["offset"].is<int>()) {
+    const struct timeval tv = {static_cast<time_t>(doc["time"].as<int64_t>()), 0};
+    settimeofday(&tv, nullptr);
+    Preferences p;
+    if (p.begin("x4", false)) {
+      p.putInt("tzoff", doc["offset"].as<int>());
+      p.end();
+    }
+  }
+  DashSettings s = dashLoadSettings();
+  bool changed = false;
+  if (doc["code"].is<const char*>()) {
+    const std::string given = doc["code"].as<const char*>();
+    const std::string code = normalizeCode(given);
+    if (!given.empty() && code.empty()) return setErr(r, "the brief code is 20 letters");
+    changed = changed || code != s.code;
+    s.code = code;
+  }
+  JsonVariantConst town = doc["town"];
+  if (town.is<JsonObjectConst>()) {
+    char name[41] = {};
+    copyDisplay(name, town["name"] | "", sizeof name);
+    const float lat = town["lat"] | 999.0f, lon = town["lon"] | 999.0f;
+    if (!*name || lat < -90 || lat > 90 || lon < -180 || lon > 180) return setErr(r, "bad town");
+    char a[16], o[16];
+    snprintf(a, sizeof a, "%.2f", static_cast<double>(lat));
+    snprintf(o, sizeof o, "%.2f", static_cast<double>(lon));
+    changed = changed || s.lat != a || s.lon != o || s.town != name;
+    s.town = name;
+    s.lat = a;
+    s.lon = o;
+  }
+  if (changed) dashSaveSettings(s);
+  r.dashChanged = true;
+  setOk(r);
+}
+
 }  // namespace
 
 void fileTransferReset() {
@@ -283,6 +326,7 @@ void handleLine(const Line& line, Result& r) {
   if (!strcmp(t, "app") || !*t) return handleApp(doc, r);
   if (!strcmp(t, "apps")) return handleApps(r);
   if (!strcmp(t, "wifi")) return handleWifi(doc, r);
+  if (!strcmp(t, "dash")) return handleDash(doc, r);
   if (!strcmp(t, "ota")) {
     r.wantOta = true;
     return setOk(r);

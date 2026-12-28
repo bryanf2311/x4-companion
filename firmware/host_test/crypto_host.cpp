@@ -20,6 +20,13 @@ void* EVP_PKEY_CTX_new(void*, void*);
 void EVP_PKEY_CTX_free(void*);
 int EVP_PKEY_verify_init(void*);
 int EVP_PKEY_verify(void*, const unsigned char*, size_t, const unsigned char*, size_t);
+void* EVP_CIPHER_CTX_new();
+void EVP_CIPHER_CTX_free(void*);
+const void* EVP_aes_256_gcm();
+int EVP_DecryptInit_ex(void*, const void*, void*, const unsigned char*, const unsigned char*);
+int EVP_DecryptUpdate(void*, unsigned char*, int*, const unsigned char*, int);
+int EVP_DecryptFinal_ex(void*, unsigned char*, int*);
+int EVP_CIPHER_CTX_ctrl(void*, int, int, void*);
 }
 
 namespace companion {
@@ -37,6 +44,20 @@ bool verifySignature(const uint8_t hash[32], const uint8_t* sig, size_t sigLen) 
   EVP_PKEY_CTX_free(ctx);
   EVP_PKEY_free(key);
   BIO_free(bio);
+  return ok;
+}
+
+bool aesGcmOpen(const uint8_t key[32], const uint8_t nonce[12], const uint8_t* aad, size_t aadLen, const uint8_t* in,
+                size_t n, const uint8_t tag[16], uint8_t* out) {
+  void* ctx = EVP_CIPHER_CTX_new();
+  int len = 0, last = 0;
+  uint8_t copy[16];
+  memcpy(copy, tag, 16);
+  const bool ok = EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, key, nonce) == 1 &&
+                  EVP_DecryptUpdate(ctx, nullptr, &len, aad, static_cast<int>(aadLen)) == 1 &&
+                  EVP_DecryptUpdate(ctx, out, &len, in, static_cast<int>(n)) == 1 &&
+                  EVP_CIPHER_CTX_ctrl(ctx, 0x11 /* set tag */, 16, copy) == 1 && EVP_DecryptFinal_ex(ctx, out + len, &last) == 1;
+  EVP_CIPHER_CTX_free(ctx);
   return ok;
 }
 

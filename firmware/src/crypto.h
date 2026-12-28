@@ -19,4 +19,8 @@ class Sha256 {
 // True if `sig` (DER) is the publisher's signature of `hash`.
 bool verifySignature(const uint8_t hash[32], const uint8_t* sig, size_t sigLen);
 
+// AES-256-GCM. False if the data was changed or the key is wrong.
+bool aesGcmOpen(const uint8_t key[32], const uint8_t nonce[12], const uint8_t* aad, size_t aadLen, const uint8_t* in,
+                size_t n, const uint8_t tag[16], uint8_t* out);
+
 }  // namespace companion

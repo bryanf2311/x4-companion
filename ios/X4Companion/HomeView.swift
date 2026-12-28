@@ -11,6 +11,7 @@ struct HomeTab: View {
                 VStack(spacing: 28) {
                     device
                     if let update = state.firmwareUpdate { updateCard(update) }
+                    dashboard
                     apps
                 }
                 .padding(.horizontal, 20)
@@ -62,6 +63,29 @@ struct HomeTab: View {
             Text(value).font(.body.weight(.semibold)).monospacedDigit().foregroundStyle(Theme.ink)
         }
         .accessibilityElement(children: .combine)
+    }
+
+    // MARK: - Dashboard
+
+    private var dashboard: some View {
+        NavigationLink(value: Route.dashboard) {
+            HStack(spacing: 14) {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Theme.panelInk)
+                    .frame(width: 52, height: 52)
+                    .overlay(Image(systemName: "sun.max").font(.title3.weight(.semibold)).foregroundStyle(Theme.panel))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Dashboard").font(.body.weight(.semibold)).foregroundStyle(Theme.ink)
+                    Text("Morning brief and weather").font(.subheadline).foregroundStyle(Theme.muted)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Theme.muted)
+                    .accessibilityHidden(true)
+            }
+            .contentShape(Rectangle())
+            .card(padding: 12)
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Update
