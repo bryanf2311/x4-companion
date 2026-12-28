@@ -273,13 +273,6 @@ void handleDash(JsonDocument& doc, Result& r) {
   }
   DashSettings s = dashLoadSettings();
   bool changed = false;
-  if (doc["code"].is<const char*>()) {
-    const std::string given = doc["code"].as<const char*>();
-    const std::string code = normalizeCode(given);
-    if (!given.empty() && code.empty()) return setErr(r, "the brief code is 20 letters");
-    changed = changed || code != s.code;
-    s.code = code;
-  }
   JsonVariantConst town = doc["town"];
   if (town.is<JsonObjectConst>()) {
     char name[41] = {};

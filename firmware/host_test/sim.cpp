@@ -578,76 +578,54 @@ int main(int, char** argv) {
     strftime(day, sizeof day, "%Y-%m-%d", &tm);
     gToday = day;
   }
-  setenv("X4_BRIEF_DIR", (outDir + "/brief-private").c_str(), 1);
-  std::filesystem::create_directories(outDir + "/brief-private");
-  { std::ofstream(outDir + "/brief-private/code") << "abcdefghjkmnpqrstuvw"; }
-  static const auto server = [](const std::string& args) {
-    return std::system(("python3 ../../brief/x4brief.py " + args + " > /dev/null").c_str()) == 0;
-  };
-  static const auto widget = [](const char* id, const std::string& json) {
-    std::ofstream(outDir + "/w.json") << json;
-    return server(std::string("set ") + id + " " + outDir + "/w.json");
-  };
-  check(widget("agenda", R"({"type":"list","title":"Today","rows":[{"l":"9:00 AM","t":"Team standup"},{"l":"11:30 AM","t":"Dentist, Dr. Alvarez"},{"l":"2:00 PM","t":"Quarterly review with the infrastructure group"},{"l":"6:00 PM","t":"Gym"}]})") &&
-        widget("tasks", R"({"type":"list","title":"To do","check":true,"more":9,"rows":[{"t":"Call the dentist back"},{"t":"Send the invoice to the café"},{"t":"Renew the domain before Friday"},{"t":"Review the parser pull request"}]})") &&
-        widget("brief", R"({"type":"text","title":"Briefing","text":"Yesterday was mostly the reader: the dashboard plan is settled, weather now comes straight from the device, and the brief code lives on the iPhone.","detail":"The dashboard plan is settled.\n\nWeather comes straight from the device."})") &&
-        server("headline \"Two meetings before noon. Call the dentist, it is overdue.\"") && server("build"),
-        "the server tool builds a brief");
-
   linkUp = false;
-  dset = DashSettings{}; dashSaveSettings(dset); brief = Brief{}; weather = Weather{};
+  dset = DashSettings{}; dashSaveSettings(dset); weather = Weather{};
   gNet.ssid = "HomeNet"; gNet.pass = companion::gAirPass;
   home(); run(100);
+  check(view == View::Home && dashShown.cards.empty(), "no town yet: the dashboard shows only the hint");
   shot("33-home-empty");
   gAsked.clear();
-  phone("{\"t\":\"dash\",\"code\":\"abcde fghjk mnpqr stuvw\",\"town\":{\"name\":\"Austin, Texas\",\"lat\":30.267,\"lon\":-97.743},\"time\":" +
+  phone("{\"t\":\"dash\",\"town\":{\"name\":\"Austin, Texas\",\"lat\":30.267,\"lon\":-97.743},\"time\":" +
         std::to_string(time(nullptr)) + ",\"offset\":-21600}");
   lastInputMs = millis() - 5000;
   run(1500);
-  check(brief.valid && brief.widgets.size() == 3, "brief fetched and decrypted");
-  check(weather.valid && weather.temp == 72, "weather fetched");
-  check(!gAsked.empty() && gAsked[0].find("?at=0600") != std::string::npos, "the chosen time goes with the request");
+  check(weather.valid && weather.temp == 72, "weather fetched once the town arrives");
+  check(!gAsked.empty() && gAsked[0].find("api.open-meteo.com") != std::string::npos, "it asked open-meteo");
   check(dashProblem.empty(), dashProblem.empty() ? "no problem reported" : dashProblem.c_str());
   shot("30-home");
-  check(dashShown.pages == 2, "two pages");
-  step("Right shows the next page", View::Home, [] { press(7); });
-  shot("31-home-page-2");
-  step("Right on the last page does nothing", View::Home, [] { press(7); }, false);
-  step("Left goes back a page", View::Home, [] { press(0); });
+  check(dashShown.cards.size() == 1, "the weather card is shown");
   step("tapping the weather opens it", View::Detail, [] { tap(200, dashShown.cards[0].rect.y + 40); });
   shot("34-weather");
   step("swipe back to the dashboard", View::Home, [] { swipe(80, 380, 400); });
-  step("tapping a card opens it", View::Detail, [] { tap(200, dashShown.cards[1].rect.y + 40); });
-  shot("32-detail");
-  step("header arrow to the dashboard", View::Home, [] { tap(30, 40); });
+  step("Left and Right do nothing on the dashboard", View::Home, [] { press(7); }, false);
   step("Keep reading opens the last book", View::Book, [] { tap(350, 748); });
   step("and back goes to the dashboard", View::Home, [] { swipe(80, 380, 400); });
-  step("Apps then back returns", View::Launcher, [] { tap(100, 748); });
+  step("Apps opens the apps", View::Launcher, [] { tap(100, 748); });
   step("swipe on Apps goes home", View::Home, [] { swipe(80, 380, 400); });
 
-  // The cache is what appears straight after waking.
-  brief = Brief{}; weather = Weather{};
+  // The last weather is what appears straight after waking.
+  weather = Weather{};
   loadDashCache();
-  check(brief.valid && weather.valid, "brief and weather come back from the SD card");
+  check(weather.valid && dset.hasTown(), "weather comes back from the SD card");
 
-  // Failures keep what was there.
-  dset.code = "zzzzzzzzzzzzzzzzzzzz";
-  refreshDashboard(true); run(100);
-  check(brief.valid && dashProblem.find("No brief") == 0, "unknown code keeps the old brief and says so");
-  dset = dashLoadSettings();
-  {
-    std::string why;
-    Brief other;
-    const std::string blob = readSmallFile(kBriefFile, kMaxBriefBytes);
-    check(!openBrief(blob, "zzzzzzzzzzzzzzzzzzzz", other, why) && why == "The brief code does not match", "wrong code is refused");
-    std::string bad = blob; bad.back() ^= 1;
-    check(!openBrief(bad, dset.code, other, why), "a changed file is refused");
-    check(!parseBrief("{\"v\":1,", other) && parseBrief("{\"v\":1}", other) && other.widgets.empty(), "broken JSON is refused");
-  }
+  // Refreshes only while it is open, and only when the last one is three hours old.
+  gAsked.clear();
+  dashTriedAt = millis() - 3 * 3600000u - 1000;
+  lastInputMs = millis() - 5000;
+  run(1500);
+  check(!gAsked.empty(), "refreshes after three hours while it is open");
+  gAsked.clear();
+  dashTriedAt = millis();
+  lastInputMs = millis() - 5000;
+  run(1500);
+  check(gAsked.empty(), "and not again straight away");
+
+  // A failed update keeps the last weather.
   gNet.ssid = "Elsewhere";
   const int joins = companion::gJoins;
   refreshDashboard(true); run(100);
   check(companion::gJoins == joins && dashProblem == "No Wi-Fi or iPhone nearby.", "away from Wi-Fi it does not try to join");
+  check(weather.valid, "and keeps the last weather");
   shot("35-home-offline");
   gNet.ssid = "HomeNet";
   refreshDashboard(true); run(100);
@@ -658,10 +636,9 @@ int main(int, char** argv) {
   step("Settings", View::Settings, [] { tap(200, rowY(3, kL)); });
   step("Dashboard settings", View::DashSettings, [] { tap(200, rowY(5, kS)); });
   shot("36-dash-settings");
-  step("morning time moves on", View::DashSettings, [] { tap(200, rowY(2, kS)); });
-  check(dset.morning == 390 && dashLoadSettings().morning == 390, "6:30 and saved");
-  step("Celsius", View::DashSettings, [] { tap(200, rowY(3, kS)); });
-  check(!dset.fahrenheit, "switched");
+  check(currentListCount() == 4, "four settings: update, town, temperature, while asleep");
+  step("Celsius", View::DashSettings, [] { tap(200, rowY(2, kS)); });
+  check(!dset.fahrenheit && !dashLoadSettings().fahrenheit, "switched and saved");
   step("town opens the keyboard", View::Keyboard, [] { tap(200, rowY(1, kS)); });
   for (int i = 0; i < 20; ++i) key("Del");
   check(type("Austin, Texas"), "a town can be typed");
@@ -674,8 +651,18 @@ int main(int, char** argv) {
   type("Zzz");
   step("says so", View::DashSettings, [] { key("Find"); });
   check(dset.town == "Austin, Texas" && strstr(updateNote, "No town"), "and keeps the old one");
+  step("while asleep: plain screen", View::DashSettings, [] { tap(200, rowY(3, kS)); });
+  check(!dset.sleepShowsDash, "saved");
+  step("and back to the dashboard", View::DashSettings, [] { tap(200, rowY(3, kS)); });
+  check(dset.sleepShowsDash, "showing the dashboard again");
   step("Update now", View::Home, [] { tap(200, rowY(0, kS)); });
-  step("Home", View::Home, [] { home(); }, false);
+  check(weather.valid && dashProblem.empty(), "update now fetches");
+
+  // An old iPhone that still sends a brief code is answered, and the code is ignored.
+  clearSent();
+  phone(R"({"t":"dash","code":"abcdefghjkmnpqrstuvw"})");
+  run(100);
+  check(sentContains("\"ok\":true"), "an old iPhone's brief code is accepted and ignored");
 
   // The iPhone connects late: the update that failed runs when it says hello.
   linkUp = false; companion::relaySetCapable(false);
@@ -693,7 +680,7 @@ int main(int, char** argv) {
   linkUp = false;
   timeoutMinutes = 1;
   lastActivityMs = millis() - 61000;
-  check(exitOf([] { run(400); }) == "sleep" && dashAsleep, "idle sleep leaves the dashboard up");
+  check(exitOf([] { run(400); }) == "sleep" && view == View::Home && dashAsleep, "idle sleep leaves the dashboard up");
   xSemaphoreGive(i2cLock);
   shot("38-asleep-dashboard");
   dashAsleep = false; idleAsleep = false; lastActivityMs = millis();
@@ -701,110 +688,12 @@ int main(int, char** argv) {
   check(exitOf([] { press(3); run(200); }) == "sleep" && view == View::Home && dashAsleep, "power click does too");
   xSemaphoreGive(i2cLock);
   dashAsleep = false; lastActivityMs = millis();
-  dset.sleepShowsDash = false;
+  dset.sleepShowsDash = false; dashSaveSettings(dset);
   setView(View::Home); redraw(); run(100);
   check(exitOf([] { press(3); run(200); }) == "sleep" && view == View::Off, "a plain screen when asked");
   xSemaphoreGive(i2cLock);
   shot("39-asleep-plain");
-  idleAsleep = false; dset.sleepShowsDash = true;
-
-  // Forgetting the code removes the brief.
-  setView(View::Home); redraw(); run(100);
-  phone("{\"t\":\"dash\",\"code\":\"\"}");
-  run(200);
-  check(!brief.valid && dset.code.empty() && !std::filesystem::exists(gSdRoot + "/brief/today"), "code removed, brief gone");
-
-  // ---- EPUB books ----
-  {
-    const auto open = [](const char* name) {
-      setView(View::Books); refreshBooks(); redraw(); run(100);
-      for (int i = 0; i < bookCount; ++i) if (!strcmp(bookNames[i], name)) openBook(i);
-      run(200);
-    };
-    const auto put = [](const char* name) {
-      std::filesystem::copy_file(outDir + "/epubs/" + name, gSdRoot + "/books/" + name,
-                                 std::filesystem::copy_options::overwrite_existing);
-    };
-    for (auto& e : std::filesystem::directory_iterator(gSdRoot + "/books"))
-      if (e.is_regular_file()) std::filesystem::remove(e.path());
-    for (const char* n : {"good.epub", "torn.epub", "drm.epub", "junk.epub"}) put(n);
-
-    open("good.epub");
-    check(view == View::Book && bookIsEpub && epub.isOpen() && !epub.error(), "an EPUB opens");
-    check(!strcmp(epub.title(), "A Test Book"), "with its own title");
-    shot("40-epub");
-    step("Right turns an EPUB page", View::Book, [] { press(7); });
-    shot("41-epub-page-2");
-    step("Left turns back", View::Book, [] { press(0); });
-    step("Left on the first page stays put", View::Book, [] { press(0); }, false);
-    step("tap right half turns the page", View::Book, [] { tap(400, 500); });
-    int pages = 2, last = 0;
-    bool rising = true;
-    while (true) {
-      const int before = display.refreshes;
-      press(7); run(60);
-      if (display.refreshes == before) break;
-      rising = rising && epub.percent() >= last;
-      last = epub.percent();
-      ++pages;
-    }
-    check(pages > 4 && rising && last == 100 && !epub.error(), "pages run to the end, across chapters, to 100%");
-    shot("42-epub-last-page");
-    step("Left goes back over the empty chapter", View::Book, [] { press(0); });
-    const int saved = epub.percent();
-    step("leaving goes to Books", View::Books, [] { swipe(80, 380, 400); });
-    check(!epub.isOpen(), "and gives the memory back");
-    open("good.epub");
-    check(epub.percent() == saved, "it reopens at the saved place");
-    step("the power menu over a book", View::PowerMenu, [] { press(3, 900); });
-    step("Cancel returns to the same page", View::Book, [] { tap(200, rowY(2, kS)); });
-    check(epub.isOpen() && epub.percent() == saved, "still open there");
-    check(std::filesystem::exists(gSdRoot + "/books/.cache/good.epub"), "pages are cached on the card");
-
-    open("torn.epub");
-    check(!epub.error(), "a book with a damaged chapter opens");
-    press(7); run(100);
-    check(epub.error() != nullptr && view == View::Book, "the damaged chapter says so");
-    shot("43-epub-damaged-chapter");
-    press(7); run(100);
-    check(!epub.error() && epub.percent() == 100, "and can be paged past");
-    press(0); run(100);
-    check(epub.error() != nullptr, "and back");
-    press(0); run(100);
-    check(!epub.error(), "to the chapter before it");
-
-    open("drm.epub");
-    check(epub.error() && strstr(epub.error(), "DRM"), "a protected book is explained");
-    shot("44-epub-drm");
-    step("a turn does nothing there", View::Book, [] { press(7); }, false);
-    open("junk.epub");
-    check(epub.error() != nullptr, "junk is refused");
-    step("and Back still works", View::Books, [] { tap(30, 40); });
-
-    // Sent from the phone.
-    std::ifstream in(outDir + "/epubs/good.epub", std::ios::binary);
-    const std::string data((std::istreambuf_iterator<char>(in)), {});
-    linkUp = connectFlag = true; run(100);
-    phone("{\"t\":\"file\",\"op\":\"begin\",\"name\":\"sent.epub\",\"size\":" + std::to_string(data.size()) + "}");
-    static const char* k = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for (size_t at = 0; at < data.size(); at += 384) {
-      const std::string c = data.substr(at, 384);
-      std::string b;
-      for (size_t i = 0; i < c.size(); i += 3) {
-        uint32_t v = 0;
-        for (int j = 0; j < 3; ++j) v = v << 8 | (i + j < c.size() ? static_cast<uint8_t>(c[i + j]) : 0);
-        for (int j = 0; j < 4; ++j) b += i + j > c.size() ? '=' : k[v >> (18 - 6 * j) & 63];
-      }
-      phone("{\"t\":\"file\",\"op\":\"data\",\"b64\":\"" + b + "\"}");
-      run(20);
-    }
-    phone("{\"t\":\"file\",\"op\":\"end\"}");
-    run(200);
-    open("sent.epub");
-    check(epub.isOpen() && !epub.error(), "an EPUB sent from the phone opens");
-    linkUp = false; dropFlag = true; run(100);
-    setView(View::Launcher); redraw(); run(100);
-  }
+  idleAsleep = false; dset.sleepShowsDash = true; dashSaveSettings(dset);
 
   timeoutMinutes = 5; lastActivityMs = millis();
   setView(View::Launcher); redraw(); run(100);

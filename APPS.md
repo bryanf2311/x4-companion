@@ -140,3 +140,55 @@ Static files under one base URL.
 ```
 
 `GET <base>/index.json`. `url` values are relative to `<base>/`.
+
+## Widgets (planned, not built yet)
+
+The home screen will show small pieces of information from installed apps, the way the
+Even G2 dashboard does. The user picks which widgets show and in what order. **The firmware
+does not draw widgets yet**, so an app can declare them now, but nothing shows until the
+dashboard update lands. Until then, keep the app's main screen complete on its own.
+
+### Manifest
+
+```json
+"widgets": [{"id": "next", "name": "Next event", "sizes": ["full", "half"]}]
+```
+
+`id`: `[a-z0-9-]`, up to 24 characters, unique within the app. `name`: shown in the widget
+picker, at most 39 bytes. `sizes`: `half` is 215 x 120 px, `full` is 440 x 120 px. Give the
+smallest size that still makes sense.
+
+### `main.lua`
+
+```lua
+function widget(id, size)   -- drawn with the same ui.* calls as draw()
+  local w = size == "full" and 440 or 215
+  ui.rect(0, 0, w, 120, {radius = 16, width = 2})
+  ui.text(16, 9, w - 32, 30, "Next", {font = "small"})
+  ui.text(16, 44, w - 32, 34, store.get("next_title") or "Nothing today", {font = "body", lines = 1})
+  ui.text(16, 82, w - 32, 28, store.get("next_when") or "", {font = "small"})
+end
+```
+
+Coordinates are relative to the widget's top-left corner. Drawing outside the box is clipped.
+
+### Rules
+
+- **Draw from saved data only.** `widget()` must not call `http.get` or wait on anything.
+  Keep what it shows in `store.set`, filled by `on_message` (from the iPhone) or `on_timer`.
+- **Refresh rarely.** The screen only changes when the app's data changes. Do not use a
+  timer that redraws a widget more often than once a minute, and do not fetch more often
+  than once an hour. Every redraw costs battery and time on e-ink.
+- **Short text.** At most 3 lines of `small` or 1 line of `body`. No paragraphs, no
+  emoji, no markdown. The X4 is small and should be read at a glance.
+- **Tap opens the app.** A tap on a widget runs `on_open` for the app, like opening it
+  from Apps. Widgets have no tap handler of their own.
+- **No network, no timers, no AI calls on the device.** Work that needs an AI or a
+  server belongs on the iPhone (`phone.js`), which pushes the result into `store`.
+- Permissions are the same as the app's. A widget never gets more than the app has.
+
+### Testing
+
+`tools/preview.py <id> shot` shows the app's screens; widgets will get their own preview
+size once the dashboard lands. Until then, check the text fits in the box at both sizes
+by drawing it in a test `draw()`.

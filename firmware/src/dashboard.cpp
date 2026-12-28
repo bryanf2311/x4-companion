@@ -9,7 +9,6 @@
 #include <cstring>
 #include <ctime>
 
-#include "crypto.h"
 #include "draw.h"
 #include "text.h"
 #include "weather_icons.h"
@@ -27,27 +26,11 @@ Rect rc(int x, int y, int w, int h) { return freeink::ui::makeRect(x, y, w, h); 
 Paint ink() { return Paint::solid(Color::Black); }
 
 // Text the fonts can draw, cut to `cap` bytes on a whole character.
-std::string clean(const char* s, size_t cap, bool newlines = false) {
+std::string clean(const char* s, size_t cap) {
   std::string out(cap + 1, '\0');
-  copyDisplay(&out[0], s ? s : "", cap + 1, newlines);
+  copyDisplay(&out[0], s ? s : "", cap + 1);
   out.resize(strlen(out.c_str()));
   return out;
-}
-
-std::string hex(const uint8_t* d, size_t n) {
-  static const char* k = "0123456789abcdef";
-  std::string s;
-  for (size_t i = 0; i < n; ++i) {
-    s += k[d[i] >> 4];
-    s += k[d[i] & 15];
-  }
-  return s;
-}
-
-void digest(const std::string& text, uint8_t out[32]) {
-  Sha256 sha;
-  sha.update(text.data(), text.size());
-  sha.finish(out);
 }
 
 std::string urlEncode(const std::string& s) {
@@ -102,16 +85,11 @@ int weekday(const Day& d) {  // Sakamoto; 0 = Sunday
   return (y + y / 4 - y / 100 + y / 400 + t[d.month - 1] + d.day) % 7;
 }
 
-struct Moment {
-  Day date;
-  int hour, minute;
-};
-
-Moment local(int64_t utc, int offset) {
+Day localDay(int64_t utc, int offset) {
   const time_t t = static_cast<time_t>(utc + offset);
   struct tm tm{};
   gmtime_r(&t, &tm);
-  return {{tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday}, tm.tm_hour, tm.tm_min};
+  return {tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday};
 }
 
 std::string isoDay(const Day& d) {
@@ -120,111 +98,17 @@ std::string isoDay(const Day& d) {
   return s;
 }
 
-// The day the screen is about: today if the clock is set, else the newest data's day.
+// Today if the clock is set, else the day of the weather that is shown.
 Day shownDay(const DashView& v) {
-  if (v.time.known) return local(v.time.now, v.time.offset).date;
-  const std::string brief = v.brief->valid ? v.brief->date : "";
-  const std::string weather = v.weather->valid ? v.weather->date : "";
-  return parseDay(brief > weather ? brief : weather);
-}
-
-std::string updatedLine(const DashView& v) {
-  if (v.updating) return "Updating...";
-  if (v.problem) return "Couldn't update";
-  const Brief& b = *v.brief;
-  if (!b.valid) return "";
-  const Day written = parseDay(b.date);
-  char s[40];
-  if (written.ok() && isoDay(shownDay(v)) != b.date) {
-    snprintf(s, sizeof s, "From %.3s %d", kMonths[written.month - 1], written.day);
-  } else if (v.time.known && b.generated > 0) {
-    const Moment m = local(b.generated, v.time.offset);
-    snprintf(s, sizeof s, "Updated %d:%02d %s", m.hour % 12 ? m.hour % 12 : 12, m.minute, m.hour < 12 ? "AM" : "PM");
-  } else {
-    s[0] = '\0';
-  }
-  return s;
+  if (v.time.known) return localDay(v.time.now, v.time.offset);
+  return v.weather->valid ? parseDay(v.weather->date) : Day{};
 }
 
 // ---------- drawing ----------
 
-// How many lines `s` needs in `width`, wrapping at spaces.
-int lineCount(DrawTarget& t, const std::string& s, freeink::ui::FontId font, int width, int cap) {
-  int lines = 1;
-  std::string line, word;
-  const auto place = [&] {
-    if (word.empty()) return;
-    const std::string joined = line.empty() ? word : line + " " + word;
-    if (!line.empty() && stringWidth(t, joined.c_str(), font) > width) {
-      ++lines;
-      line = word;
-    } else {
-      line = joined;
-    }
-    word.clear();
-  };
-  for (char c : s) {
-    if (c == ' ') place();
-    else word += c;
-  }
-  place();
-  return lines < cap ? lines : cap;
-}
-
-constexpr int kCardX = 20, kCardW = 440, kRowH = 34, kTextH = 28;
-constexpr int kTop = 248, kBottom = 700, kGap = 10, kWeatherH = 116, kStatH = 120;
-
-int cardHeight(DrawTarget& t, const DashWidget& w) {
-  switch (w.type) {
-    case DashWidget::Type::List: return 56 + kRowH * static_cast<int>(w.rows.empty() ? 1 : w.rows.size());
-    case DashWidget::Type::Text: return 56 + kTextH * lineCount(t, w.text, FontSmall, kCardW - 32, 5);
-    case DashWidget::Type::Stat: return kStatH;
-  }
-  return kStatH;
-}
+constexpr int kCardX = 20, kCardW = 440, kGap = 10, kWeatherH = 116, kHintH = 120;
 
 void frame(DrawTarget& t, const Rect& r) { t.stroke(r, ink(), 2, 16); }
-
-void cardTitle(DrawTarget& t, const Rect& r, const std::string& title, const char* right) {
-  drawString(t, rc(r.x + 16, r.y + 9, r.width - 32, 30), title.c_str(), FontSmall);
-  if (right && *right) drawString(t, rc(r.x + 16, r.y + 9, r.width - 32, 30), right, FontSmall, TextAlign::Right);
-  t.fill(rc(r.x + 16, r.y + 41, r.width - 32, 1), ink());
-}
-
-void drawWidget(DrawTarget& t, const Rect& r, const DashWidget& w) {
-  frame(t, r);
-  if (w.type == DashWidget::Type::Stat) {
-    drawString(t, rc(r.x + 16, r.y + 9, r.width - 32, 30), w.title.c_str(), FontSmall);
-    drawString(t, rc(r.x + 16, r.y + 40, r.width - 32, 44), w.value.c_str(), FontTitle);
-    drawString(t, rc(r.x + 16, r.y + 82, r.width - 32, 30), w.text.c_str(), FontSmall);
-    return;
-  }
-  char more[24] = {};
-  if (w.more > 0) snprintf(more, sizeof more, "+%d more", w.more);
-  cardTitle(t, r, w.title, more);
-  if (w.type == DashWidget::Type::Text) {
-    const int lines = (r.height - 56) / kTextH;
-    drawString(t, rc(r.x + 16, r.y + 47, r.width - 32, kTextH * lines), w.text.c_str(), FontSmall, TextAlign::Left,
-               Color::Black, lines);
-    return;
-  }
-  int y = r.y + 47;
-  if (w.rows.empty()) drawString(t, rc(r.x + 16, y, r.width - 32, kRowH), "Nothing today", FontSmall);
-  bool labels = false;
-  for (const auto& row : w.rows) labels = labels || !row.label.empty();
-  for (const auto& row : w.rows) {
-    int x = r.x + 16;
-    if (w.check) {
-      t.stroke(rc(x + 2, y + 8, 18, 18), ink(), 2, 4);
-      x += 32;
-    } else if (labels) {
-      drawString(t, rc(x, y, 108, kRowH), row.label.c_str(), FontSmall);
-      x += 114;
-    }
-    drawString(t, rc(x, y, r.right() - 16 - x, kRowH), row.text.c_str(), FontSmall);
-    y += kRowH;
-  }
-}
 
 const uint8_t* weatherIcon(int code) {
   if (code == 0 || code == 1) return kWeatherSun;
@@ -256,7 +140,7 @@ void drawHint(DrawTarget& t, const Rect& r, const char* title, const char* text)
   frame(t, r);
   drawString(t, rc(r.x + 16, r.y + 12, r.width - 32, 34), title, FontBody);
   drawString(t, rc(r.x + 16, r.y + 50, r.width - 32, r.height - 58), text, FontSmall, TextAlign::Left, Color::Black,
-             (r.height - 58) / kTextH);
+             (r.height - 58) / 28);
 }
 
 }  // namespace
@@ -267,12 +151,10 @@ DashSettings dashLoadSettings() {
   DashSettings s;
   Preferences p;
   if (p.begin("x4", true)) {
-    s.code = p.getString("dcode", "").c_str();
     s.town = p.getString("dtown", "").c_str();
     s.lat = p.getString("dlat", "").c_str();
     s.lon = p.getString("dlon", "").c_str();
     s.fahrenheit = p.getInt("dfahr", 1) != 0;
-    s.morning = p.getInt("dmorning", s.morning);
     s.sleepShowsDash = p.getInt("dsleep", 1) != 0;
     p.end();
   }
@@ -282,88 +164,12 @@ DashSettings dashLoadSettings() {
 void dashSaveSettings(const DashSettings& s) {
   Preferences p;
   if (!p.begin("x4", false)) return;
-  p.putString("dcode", s.code.c_str());
   p.putString("dtown", s.town.c_str());
   p.putString("dlat", s.lat.c_str());
   p.putString("dlon", s.lon.c_str());
   p.putInt("dfahr", s.fahrenheit);
-  p.putInt("dmorning", s.morning);
   p.putInt("dsleep", s.sleepShowsDash);
   p.end();
-}
-
-// ---------- brief ----------
-
-std::string normalizeCode(const std::string& text) {
-  std::string out;
-  for (unsigned char c : text) {
-    if (c == ' ' || c == '-') continue;
-    if (!isalpha(c)) return "";
-    out += static_cast<char>(tolower(c));
-  }
-  return out.size() == 20 ? out : "";
-}
-
-std::string briefPath(const std::string& code, int morning) {
-  uint8_t id[32];
-  digest("x4-brief-id:" + code, id);
-  char at[16];
-  snprintf(at, sizeof at, "?at=%02d%02d", morning / 60, morning % 60);
-  return "/brief/" + hex(id, 16) + at;
-}
-
-// "X4B1", a 12-byte nonce, then AES-256-GCM ciphertext with its 16-byte tag.
-bool openBrief(const std::string& blob, const std::string& code, Brief& out, std::string& why) {
-  if (blob.size() < 4 + 12 + 16 || blob.size() > kMaxBriefBytes || blob.compare(0, 4, "X4B1") != 0) {
-    why = "The brief on the server is damaged";
-    return false;
-  }
-  uint8_t key[32];
-  digest("x4-brief-key:" + code, key);
-  const auto* p = reinterpret_cast<const uint8_t*>(blob.data());
-  const size_t n = blob.size() - 4 - 12 - 16;
-  std::string json(n, '\0');
-  if (!aesGcmOpen(key, p + 4, p, 4, p + 16, n, p + 16 + n, reinterpret_cast<uint8_t*>(&json[0]))) {
-    why = "The brief code does not match";
-    return false;
-  }
-  if (!parseBrief(json, out)) {
-    why = "The brief on the server is damaged";
-    return false;
-  }
-  return true;
-}
-
-bool parseBrief(const std::string& json, Brief& out) {
-  JsonDocument doc;
-  if (deserializeJson(doc, json) || (doc["v"] | 0) != 1) return false;
-  Brief b;
-  b.valid = true;
-  b.generated = doc["generated"] | static_cast<int64_t>(0);
-  b.date = clean(doc["date"] | "", 10);
-  b.headline = clean(doc["headline"] | "", 120);
-  for (JsonObjectConst w : doc["widgets"].as<JsonArrayConst>()) {
-    if (b.widgets.size() >= 8) break;
-    const char* type = w["type"] | "";
-    DashWidget out_;
-    if (!strcmp(type, "list")) out_.type = DashWidget::Type::List;
-    else if (!strcmp(type, "stat")) out_.type = DashWidget::Type::Stat;
-    else if (!strcmp(type, "text")) out_.type = DashWidget::Type::Text;
-    else continue;
-    out_.title = clean(w["title"] | "", 24);
-    out_.value = clean(w["value"] | "", 12);
-    out_.text = clean(w["text"] | "", 400);
-    out_.detail = clean(w["detail"] | "", 4000, true);
-    out_.check = w["check"] | false;
-    out_.more = w["more"] | 0;
-    for (JsonObjectConst r : w["rows"].as<JsonArrayConst>()) {
-      if (out_.rows.size() >= 5) break;
-      out_.rows.push_back({clean(r["l"] | "", 12), clean(r["t"] | "", 80)});
-    }
-    b.widgets.push_back(std::move(out_));
-  }
-  out = std::move(b);
-  return true;
 }
 
 // ---------- weather ----------
@@ -446,24 +252,23 @@ const char* weatherName(int code) {
 
 // ---------- screen ----------
 
-DashLayout drawDashboard(DrawTarget& t, const DashView& v, int page) {
+DashLayout drawDashboard(DrawTarget& t, const DashView& v) {
   DashLayout out;
-  const Brief& brief = *v.brief;
   const DashSettings& set = *v.settings;
   const Day day = shownDay(v);
+  const char* status = v.updating ? "Updating..." : v.problem ? "Couldn't update" : "";
 
   // Date, battery, phone.
-  const std::string updated = updatedLine(v);
   if (day.ok()) {
     char num[4];
     snprintf(num, sizeof num, "%d", day.day);
     drawString(t, rc(20, 6, 172, 155), num, FontHuge);
-    drawString(t, rc(204, 42, 200, 44), kDays[weekday(day)], FontTitle);
+    drawString(t, rc(204, 42, 256, 44), kDays[weekday(day)], FontTitle);
     drawString(t, rc(204, 86, 256, 34), kMonths[day.month - 1], FontBody);
-    drawString(t, rc(204, 122, 256, 28), updated.c_str(), FontSmall);
+    drawString(t, rc(204, 122, 256, 28), status, FontSmall);
   } else {
     drawString(t, rc(20, 46, 340, 48), "X4 Companion", FontTitle);
-    drawString(t, rc(20, 100, 340, 28), updated.c_str(), FontSmall);
+    drawString(t, rc(20, 100, 340, 28), status, FontSmall);
   }
   if (v.battery >= 0) {
     const Rect body = rc(418, 12, 38, 20);
@@ -475,84 +280,25 @@ DashLayout drawDashboard(DrawTarget& t, const DashView& v, int page) {
     snprintf(pct, sizeof pct, "%d%%", v.battery);
     drawString(t, rc(338, 8, 72, 28), pct, FontSmall, TextAlign::Right);
   }
-  if (v.linked) t.fill(rc(444, 56, 14, 14), ink(), 7);  // the iPhone is connected
+  if (v.linked) t.fill(rc(444, 56, 14, 14), ink(), 7);
   out.header = rc(0, 0, 480, 160);
 
-  // Headline, only while it is about the day on screen.
-  const bool current = brief.valid && isoDay(day) == brief.date;
-  const bool headline = current && !brief.headline.empty();
-  if (headline) {
-    drawString(t, rc(20, 162, 440, 68), brief.headline.c_str(), FontBody, TextAlign::Left, Color::Black, 2);
-  }
-  const int rule = headline ? 236 : day.ok() ? 164 : 144;
+  const int rule = day.ok() ? 164 : 144;
   t.fill(rc(20, rule, 440, 3), ink());
 
-  // Cards, packed into pages in order: weather first, then the brief's widgets.
+  // Weather card, or a card that says how to get one.
+  int y = rule + 12;
   const bool weather = v.weather->valid && set.hasTown() && v.weather->fahrenheit == set.fahrenheit &&
-                       (!v.time.known || v.weather->date >= isoDay(day));
-  struct Placed {
-    DashCard card;
-    int page;
-  };
-  std::vector<Placed> placed;
-  const int top = rule + 12;
-  int y = top, at = 0;
-  bool half = false;  // a stat card is waiting for a neighbour on its right
-  const auto put = [&](int widget, int h, bool stat) {
-    if (stat && half) {
-      half = false;
-      placed.push_back({{rc(245, y - kStatH - kGap, 215, kStatH), widget}, at});
-      return;
-    }
-    if (y + h > kBottom && y > top) {
-      y = top;
-      ++at;
-    }
-    half = stat;
-    placed.push_back({{rc(kCardX, y, stat ? 215 : kCardW, h), widget}, at});
-    y += h + kGap;
-  };
-  if (weather) put(kDashWeather, kWeatherH, false);
-  for (size_t i = 0; i < brief.widgets.size(); ++i) {
-    const DashWidget& w = brief.widgets[i];
-    put(static_cast<int>(i), cardHeight(t, w), w.type == DashWidget::Type::Stat);
-  }
-  const int pages = placed.empty() ? 1 : placed.back().page + 1;
-  out.pages = pages < kDashMaxPages ? pages : kDashMaxPages;
-  out.page = page < 0 ? 0 : page >= out.pages ? out.pages - 1 : page;
-  for (const Placed& p : placed) {
-    if (p.page != out.page) continue;
-    out.cards.push_back(p.card);
-    if (p.card.widget == kDashWeather) drawWeather(t, p.card.rect, *v.weather, set.town);
-    else drawWidget(t, p.card.rect, brief.widgets[p.card.widget]);
-  }
-
-  // What is still missing, in the space the cards left.
-  if (out.page == out.pages - 1) {
-    const auto hint = [&](const char* title, const char* text) {
-      if (y + 120 > kBottom) return;
-      drawHint(t, rc(kCardX, y, kCardW, 120), title, text);
-      y += 120 + kGap;
-    };
-    if (set.code.empty() && !brief.valid) {
-      hint("Add your morning brief", "In the iPhone app, open Dashboard and enter your brief code.");
-    } else if (!brief.valid) {
-      hint("No brief yet", v.problem ? v.problem : "It appears here after the next update.");
-    }
-    if (!set.hasTown()) {
-      hint("Add your weather", "Set a town in Settings, Dashboard, or from the iPhone app.");
-    } else if (!weather) {
-      hint("Weather", v.updating ? "Getting today's forecast..." : "Today's forecast appears after the next update.");
-    }
-  }
-
-  if (out.pages > 1) {
-    const int width = out.pages * 18 - 10;
-    for (int i = 0; i < out.pages; ++i) {
-      const Rect dot = rc(240 - width / 2 + i * 18, 704, 8, 8);
-      if (i == out.page) t.fill(dot, ink(), 4);
-      else t.stroke(dot, ink(), 2, 4);
-    }
+                       (!v.time.known || v.weather->date == isoDay(day));
+  if (weather) {
+    const Rect r = rc(kCardX, y, kCardW, kWeatherH);
+    out.cards.push_back({r, kDashWeather});
+    drawWeather(t, r, *v.weather, set.town);
+  } else if (!set.hasTown()) {
+    drawHint(t, rc(kCardX, y, kCardW, kHintH), "Add your weather", "Set a town in Settings, Dashboard, or from the iPhone app.");
+  } else {
+    drawHint(t, rc(kCardX, y, kCardW, kHintH), "Weather",
+             v.updating ? "Getting today's forecast..." : "Today's forecast appears after the next update.");
   }
 
   if (v.asleep) {
@@ -571,29 +317,14 @@ DashLayout drawDashboard(DrawTarget& t, const DashView& v, int page) {
   return out;
 }
 
-std::string dashDetail(const DashView& v, int widget, std::string& title) {
-  std::string text;
-  if (widget == kDashWeather) {
-    const Weather& w = *v.weather;
-    title = "Weather";
-    char s[200];
-    snprintf(s, sizeof s,
-             "Now %d\xC2\xB0, %s.\n\nHigh %d\xC2\xB0\nLow %d\xC2\xB0\nChance of rain %d%%\n\nForecast from open-meteo.com",
-             w.temp, weatherName(w.code), w.high, w.low, w.rain);
-    return v.settings->town + "\n\n" + s;
-  }
-  if (widget < 0 || widget >= static_cast<int>(v.brief->widgets.size())) return text;
-  const DashWidget& w = v.brief->widgets[widget];
-  title = w.title;
-  if (!w.detail.empty()) return w.detail;
-  if (w.type == DashWidget::Type::Stat) return w.value + "\n" + w.text;
-  if (w.type == DashWidget::Type::Text) return w.text;
-  for (const auto& r : w.rows) {
-    text += w.check ? "\xC2\xB7 " : r.label.empty() ? "" : r.label + "  ";
-    text += r.text + "\n\n";
-  }
-  if (w.more > 0) text += "+" + std::to_string(w.more) + " more";
-  return text.empty() ? "Nothing today" : text;
+std::string dashDetail(const DashView& v, std::string& title) {
+  const Weather& w = *v.weather;
+  title = "Weather";
+  char s[200];
+  snprintf(s, sizeof s,
+           "Now %d\xC2\xB0, %s.\n\nHigh %d\xC2\xB0\nLow %d\xC2\xB0\nChance of rain %d%%\n\nForecast from open-meteo.com",
+           w.temp, weatherName(w.code), w.high, w.low, w.rain);
+  return v.settings->town + "\n\n" + s;
 }
 
 }  // namespace companion

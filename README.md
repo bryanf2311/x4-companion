@@ -1,29 +1,11 @@
-# X4 Companion (v0.4.0)
+# X4 Companion (v0.4.1)
 
-The X4 starts on a **dashboard**: the date, a one-line headline, the weather and your morning
-brief, with **Apps** and **Keep reading** below. Tap a card for the full text, Left / Right
-for more pages. It updates when you wake it, and stays on screen while it sleeps.
+The X4 starts on a **dashboard**: the date, the weather and, later, widgets from your apps.
+Apps is one tap away. Tap a card for the full text. It refreshes the weather at most every
+three hours while it is open, and stays on screen while it sleeps.
 
 - **Weather:** set a town under Settings, Dashboard on the X4, or in the iPhone app.
-- **Morning brief:** enter your 20-letter code once in the iPhone app, under Dashboard. How the
-  brief is made and how other agents add cards: [brief/AGENTS.md](brief/AGENTS.md).
-
-An open companion OS for the Xteink X4 Pro (e-ink). The iPhone is the brain:
-it pushes apps, AI channel status and books to the X4 over Bluetooth Low Energy.
-The X4 keeps working without the phone: it reads books from the SD card and
-shows the last apps the phone sent. Built on the FreeInk SDK (MIT).
-
-```
-firmware/   ESP32-S3 firmware (PlatformIO, FreeInk SDK vendored under vendor/)
-ios/        SwiftUI app (XcodeGen project + IPA script)
-web/        browser flasher page (ESP Web Tools)
-apps/       apps for the X4 (each folder becomes a signed .xte bundle)
-store/      publish tool and read-only server for the Store and firmware updates
-PROTOCOL.md BLE message format
-APPS.md     app bundles, app APIs, Store and update formats
-docs/       how to make an app
-tools/      new_app.py and preview.py (try an app without an X4)
-```
+- **Apps and widgets:** see [APPS.md](APPS.md). Widgets are planned, not built yet.
 
 ## What it does
 

@@ -1,5 +1,5 @@
 // X4 Companion OS for the Xteink X4 Pro.
-//   Home: a dashboard with the date, a morning brief and the weather (dashboard.cpp).
+//   Home: the date, the weather and, later, the widgets of installed apps (dashboard.cpp).
 //   Apps: Books, Store, Light, Settings, installed .xte apps, pushed screens.
 //   Store and firmware updates use Wi-Fi; see APPS.md.
 //   Apps: list (tap a row to send an event to the phone), text, status.
@@ -83,7 +83,7 @@ using freeink::ui::TextStyle;
 namespace {
 
 #ifndef COMPANION_VERSION
-#define COMPANION_VERSION "0.4.0"
+#define COMPANION_VERSION "0.4.1"
 #endif
 
 enum : ActionId { ActionSelect = 1 };
@@ -228,15 +228,12 @@ bool tooShort = false;
 
 // Home screen: what it shows and when it was last fetched.
 constexpr uint32_t kPhoneWaitMs = 8000;       // time for the iPhone to connect after waking
-constexpr uint32_t kDashEveryMs = 3600000;    // then once an hour while it is showing
+constexpr uint32_t kDashEveryMs = 3 * 3600000u;  // refresh the weather at most this often while it is showing
 constexpr uint32_t kQuietMs = 1500;           // never start fetching under the user's finger
-constexpr char kBriefFile[] = "/brief/today";
 constexpr char kWeatherFile[] = "/brief/weather";
 DashSettings dset;
-Brief brief;
 Weather weather;
 DashLayout dashShown;
-int dashPage = 0;
 bool dashPending = false;   // fetch as soon as there is a way to
 bool dashUpdating = false;
 bool dashAsleep = false;
@@ -250,7 +247,7 @@ EpubReader epub;  // .epub books; text files use the pager
 bool bookIsEpub = false;
 bool forceFull = false;
 
-bool dashConfigured() { return !dset.code.empty() || dset.hasTown(); }
+bool dashConfigured() { return dset.hasTown(); }
 bool homePressedWhileBusy();
 bool drawSleepDashboard();
 
@@ -473,8 +470,6 @@ void sendHello() {
   doc["store"] = net.store;
   doc["apps"] = installedCount;
   doc["town"] = dset.town;
-  doc["code"] = !dset.code.empty();
-  doc["brief"] = brief.generated;
   std::string line;
   serializeJson(doc, line);
   line += '\n';
@@ -757,7 +752,7 @@ int launcherCount() {
 int currentListCount() {
   switch (view) {
     case View::Home: return static_cast<int>(dashShown.cards.size()) + 3;  // cards, Apps, Keep reading, date
-    case View::DashSettings: return 5;
+    case View::DashSettings: return 4;
     case View::Launcher: return launcherCount();
     case View::Store: return catalogCount;
     case View::Settings: return 6;
@@ -1004,18 +999,13 @@ void writeSmallFile(const char* path, const std::string& data) {
 
 void loadDashCache() {
   dset = dashLoadSettings();
-  brief = Brief{};
   weather = Weather{};
-  std::string why;
-  const std::string blob = readSmallFile(kBriefFile, kMaxBriefBytes);
-  if (!blob.empty() && !dset.code.empty()) openBrief(blob, dset.code, brief, why);
   const std::string saved = readSmallFile(kWeatherFile, 4096);
   if (saved.size() > 1) parseWeather(saved.substr(1), saved[0] == 'F', weather);
 }
 
 DashView dashView() {
   DashView v;
-  v.brief = &brief;
   v.weather = &weather;
   v.settings = &dset;
   const time_t now = time(nullptr);
@@ -1063,24 +1053,6 @@ bool dashOnline(std::string& why) {
   return netConnect(why);
 }
 
-bool fetchBrief(std::string& why) {
-  const NetConfig net = netLoad();
-  if (net.store.empty()) {
-    why = "Set the store address in Settings.";
-    return false;
-  }
-  std::string body;
-  int status = 0;
-  if (!netGet(net.store + briefPath(dset.code, dset.morning), body, kMaxBriefBytes, status, why)) return false;
-  if (status != 200) {
-    why = status == 404 ? "No brief on the server for this code yet." : "Server answered " + std::to_string(status);
-    return false;
-  }
-  if (!openBrief(body, dset.code, brief, why)) return false;
-  writeSmallFile(kBriefFile, body);
-  return true;
-}
-
 bool fetchWeather(std::string& why) {
   std::string body;
   int status = 0;
@@ -1093,28 +1065,22 @@ bool fetchWeather(std::string& why) {
   return true;
 }
 
-// Fetches what the home screen shows. `manual` cannot be interrupted by a tap.
+// Fetches the weather. `manual` cannot be interrupted by a tap.
 void refreshDashboard(bool manual) {
-  if (!dashConfigured()) return;
+  if (!dset.hasTown()) return;
   dashTriedAt = millis();
   dashUpdating = true;
   dashProblem.clear();
   redraw();
   drawIfDirty();
   if (!manual) relayCancelled = dashInterrupted;
-  std::string why, problem;
-  if (dashOnline(why)) {
-    if (!dset.code.empty() && !fetchBrief(why)) problem = why;
-    why.clear();
-    if (dset.hasTown() && problem != "cancelled" && !fetchWeather(why) && problem.empty()) problem = why;
-    netOff();
-  } else {
-    problem = why;
-  }
+  std::string why;
+  const bool ok = dashOnline(why) && fetchWeather(why);
+  netOff();
   relayCancelled = homePressedWhileBusy;
   dashUpdating = false;
-  if (problem == "cancelled" && !manual) dashPending = true;
-  else dashProblem = problem;
+  if (!ok && why == "cancelled" && !manual) dashPending = true;  // try again later
+  else dashProblem = ok ? "" : why;
   redraw();
 }
 
@@ -1165,23 +1131,15 @@ void findTown(const std::string& typed) {
   endBusy();
 }
 
-void cycleMorning() {
-  dset.morning += 30;
-  if (dset.morning > 9 * 60 || dset.morning < 5 * 60) dset.morning = 5 * 60;
-  dashSaveSettings(dset);
-  dashPending = !dset.code.empty();  // tells the server the new time
-  redraw();
-}
-
 void openApps() {
   fromHome = false;
   setView(View::Launcher);
   sel = 0;
 }
 
-void openDetail(int widget) {
+void openDetail() {
   std::string title;
-  detailText = dashDetail(dashView(), widget, title);
+  detailText = dashDetail(dashView(), title);
   pager.src = TextSource{};
   pager.src.mem = detailText.c_str();
   pager.src.memLen = detailText.size();
@@ -1207,7 +1165,7 @@ void keepReading() {
 // Index order matches renderHome(): the cards, Apps, Keep reading, the date.
 void activateHome(int i) {
   const int cards = static_cast<int>(dashShown.cards.size());
-  if (i < cards) openDetail(dashShown.cards[i].widget);
+  if (i < cards) openDetail();
   else if (i == cards) openApps();
   else if (i == cards + 1) keepReading();
   else if (dashConfigured()) refreshDashboard(/*manual=*/true);
@@ -1446,7 +1404,6 @@ void goBack() {
 void goHome() {
   if (view == View::Home) return;
   fromHome = false;
-  dashPage = 0;
   setView(View::Home);
   sel = 0;
 }
@@ -1565,8 +1522,7 @@ void drawRemoved(UiApp::ScreenType& screen) {
 }
 
 void renderHome(UiApp::ScreenType& screen) {
-  dashShown = drawDashboard(screen.target(), dashView(), dashPage);
-  dashPage = dashShown.page;
+  dashShown = drawDashboard(screen.target(), dashView());
   if (dashAsleep) return;
   int i = 0;
   for (const DashCard& c : dashShown.cards) screen.frame().hit(c.rect, ActionSelect, static_cast<int16_t>(i++));
@@ -1801,7 +1757,7 @@ void renderSettings(UiApp::ScreenType& screen) {
       {"Store address", store, kIconList},
       {"Screen timeout", timeout, kIconPower},
       {"Firmware update", "check the store", kIconRotateCcw},
-      {"Dashboard", "brief and weather", kIconSun},
+      {"Dashboard", "weather and widgets", kIconSun},
   };
   drawCards(screen, 6, kHeaderHeight + 16, [&](int i) { return cards[i]; });
   if (updateNote[0]) {
@@ -1812,18 +1768,15 @@ void renderSettings(UiApp::ScreenType& screen) {
 
 void renderDashSettings(UiApp::ScreenType& screen) {
   drawHeader(screen, "Dashboard", nullptr);
-  static char when[48], town[64];
-  snprintf(when, sizeof when, "written at %d:%02d %s", (dset.morning / 60 + 11) % 12 + 1, dset.morning % 60,
-           dset.morning < 720 ? "AM" : "PM");
+  static char town[64];
   copyDisplay(town, dset.hasTown() ? dset.town.c_str() : "not set", sizeof town);
-  const Card cards[5] = {
-      {"Update now", dset.code.empty() ? "brief code: add it on the iPhone" : "brief code saved", kIconRotateCcw},
+  const Card cards[4] = {
+      {"Update now", "weather", kIconRotateCcw},
       {"Weather town", town, kIconSun},
-      {"Morning brief", when, kIconFileText},
       {"Temperature", dset.fahrenheit ? "Fahrenheit" : "Celsius", kIconGauge},
       {"While asleep", dset.sleepShowsDash ? "show the dashboard" : "show a plain screen", kIconPower},
   };
-  drawCards(screen, 5, kHeaderHeight + 16, [&](int i) { return cards[i]; });
+  drawCards(screen, 4, kHeaderHeight + 16, [&](int i) { return cards[i]; });
   const char* note = updateNote[0] ? updateNote : dashProblem.c_str();
   if (*note) {
     static char shown[120];
@@ -1982,12 +1935,11 @@ void holdLatchForSleep() {
 // E-ink keeps its picture, so this is what the X4 shows while it sleeps. False if
 // there is nothing chosen to put there.
 bool drawSleepDashboard() {
-  if (!dset.sleepShowsDash || (!brief.valid && !weather.valid)) return false;
+  if (!dset.sleepShowsDash || !weather.valid) return false;
   if (appOpen) leaveApp();
   busyTitle = nullptr;
   dashAsleep = true;
   dashUpdating = false;
-  dashPage = 0;
   setView(View::Home);
   forceFull = true;  // it stays up for hours, so no ghosting
   drawIfDirty();
@@ -2123,23 +2075,20 @@ void activate(int i) {
       updateNote[0] = '\0';
       if (i == 0) {
         if (!dashConfigured()) {
-          copyStr(updateNote, "Set a town, or add your brief code on the iPhone", sizeof updateNote);
+          copyStr(updateNote, "Set a town first", sizeof updateNote);
           redraw();
           break;
         }
-        dashPage = 0;
         setView(View::Home);
         refreshDashboard(/*manual=*/true);
       } else if (i == 1) {
         askTown();
       } else if (i == 2) {
-        cycleMorning();
-      } else if (i == 3) {
         dset.fahrenheit = !dset.fahrenheit;
         dashSaveSettings(dset);
         dashPending = dset.hasTown();
         redraw();
-      } else if (i == 4) {
+      } else if (i == 3) {
         dset.sleepShowsDash = !dset.sleepShowsDash;
         dashSaveSettings(dset);
         redraw();
@@ -2168,13 +2117,7 @@ void move(int delta) {
       afterLua();
       return;
     case View::Light: adjustLight(delta * 10); return;
-    case View::Home: {
-      const int page = dashPage + delta;
-      if (page < 0 || page >= dashShown.pages) return;
-      dashPage = page;
-      setView(View::Home);  // a whole new page, like in a book
-      return;
-    }
+    case View::Home: return;  // the dashboard has nothing to scroll yet
     case View::Book:
     case View::Detail:
     case View::AppText:
@@ -2297,14 +2240,10 @@ void handleIncoming() {
     if (r.dashChanged) {
       const DashSettings before = dset;
       dset = dashLoadSettings();
-      if (dset.code != before.code) {
-        brief = Brief{};
-        SdMan.remove(kBriefFile);
-      }
-      if (dset.town != before.town || dset.lat != before.lat || dset.lon != before.lon) weather = Weather{};
-      if (dset.code != before.code || dset.town != before.town || dset.lat != before.lat || dset.lon != before.lon) {
+      if (dset.town != before.town || dset.lat != before.lat || dset.lon != before.lon) {
+        weather = Weather{};
         dashProblem.clear();
-        dashPending = dashConfigured();
+        dashPending = dset.hasTown();
         if (view == View::Home || view == View::DashSettings) redraw();
       }
     }
@@ -2368,8 +2307,9 @@ void setup() {
     }
   }
   epub.setBusy([] { showBusy("Books", "Preparing the next chapter..."); });
-  loadDashCache();                  // yesterday's screen at once, then fetch
-  dashPending = dashConfigured();
+  if (sdOk) SdMan.remove("/brief/today");  // the morning brief was removed in 0.4.1
+  loadDashCache();                  // the last weather at once
+  dashPending = false;              // fetched by Update now, or when it is three hours old
   lastActivityMs = millis();
 
   static freeink::ui::DisplayTarget target(display.getFrameBuffer(), display.getDisplayWidth(),

@@ -1,6 +1,0 @@
-[Unit]
-Description=Morning brief for the X4 (see brief/AGENTS.md)
-
-[Service]
-Type=oneshot
-ExecStart=%h/x4pro-companion/brief/run.sh
