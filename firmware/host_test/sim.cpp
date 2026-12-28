@@ -714,6 +714,98 @@ int main(int, char** argv) {
   run(200);
   check(!brief.valid && dset.code.empty() && !std::filesystem::exists(gSdRoot + "/brief/today"), "code removed, brief gone");
 
+  // ---- EPUB books ----
+  {
+    const auto open = [](const char* name) {
+      setView(View::Books); refreshBooks(); redraw(); run(100);
+      for (int i = 0; i < bookCount; ++i) if (!strcmp(bookNames[i], name)) openBook(i);
+      run(200);
+    };
+    const auto put = [](const char* name) {
+      std::filesystem::copy_file(outDir + "/epubs/" + name, gSdRoot + "/books/" + name,
+                                 std::filesystem::copy_options::overwrite_existing);
+    };
+    for (auto& e : std::filesystem::directory_iterator(gSdRoot + "/books"))
+      if (e.is_regular_file()) std::filesystem::remove(e.path());
+    for (const char* n : {"good.epub", "torn.epub", "drm.epub", "junk.epub"}) put(n);
+
+    open("good.epub");
+    check(view == View::Book && bookIsEpub && epub.isOpen() && !epub.error(), "an EPUB opens");
+    check(!strcmp(epub.title(), "A Test Book"), "with its own title");
+    shot("40-epub");
+    step("Right turns an EPUB page", View::Book, [] { press(7); });
+    shot("41-epub-page-2");
+    step("Left turns back", View::Book, [] { press(0); });
+    step("Left on the first page stays put", View::Book, [] { press(0); }, false);
+    step("tap right half turns the page", View::Book, [] { tap(400, 500); });
+    int pages = 2, last = 0;
+    bool rising = true;
+    while (true) {
+      const int before = display.refreshes;
+      press(7); run(60);
+      if (display.refreshes == before) break;
+      rising = rising && epub.percent() >= last;
+      last = epub.percent();
+      ++pages;
+    }
+    check(pages > 4 && rising && last == 100 && !epub.error(), "pages run to the end, across chapters, to 100%");
+    shot("42-epub-last-page");
+    step("Left goes back over the empty chapter", View::Book, [] { press(0); });
+    const int saved = epub.percent();
+    step("leaving goes to Books", View::Books, [] { swipe(80, 380, 400); });
+    check(!epub.isOpen(), "and gives the memory back");
+    open("good.epub");
+    check(epub.percent() == saved, "it reopens at the saved place");
+    step("the power menu over a book", View::PowerMenu, [] { press(3, 900); });
+    step("Cancel returns to the same page", View::Book, [] { tap(200, rowY(2, kS)); });
+    check(epub.isOpen() && epub.percent() == saved, "still open there");
+    check(std::filesystem::exists(gSdRoot + "/books/.cache/good.epub"), "pages are cached on the card");
+
+    open("torn.epub");
+    check(!epub.error(), "a book with a damaged chapter opens");
+    press(7); run(100);
+    check(epub.error() != nullptr && view == View::Book, "the damaged chapter says so");
+    shot("43-epub-damaged-chapter");
+    press(7); run(100);
+    check(!epub.error() && epub.percent() == 100, "and can be paged past");
+    press(0); run(100);
+    check(epub.error() != nullptr, "and back");
+    press(0); run(100);
+    check(!epub.error(), "to the chapter before it");
+
+    open("drm.epub");
+    check(epub.error() && strstr(epub.error(), "DRM"), "a protected book is explained");
+    shot("44-epub-drm");
+    step("a turn does nothing there", View::Book, [] { press(7); }, false);
+    open("junk.epub");
+    check(epub.error() != nullptr, "junk is refused");
+    step("and Back still works", View::Books, [] { tap(30, 40); });
+
+    // Sent from the phone.
+    std::ifstream in(outDir + "/epubs/good.epub", std::ios::binary);
+    const std::string data((std::istreambuf_iterator<char>(in)), {});
+    linkUp = connectFlag = true; run(100);
+    phone("{\"t\":\"file\",\"op\":\"begin\",\"name\":\"sent.epub\",\"size\":" + std::to_string(data.size()) + "}");
+    static const char* k = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (size_t at = 0; at < data.size(); at += 384) {
+      const std::string c = data.substr(at, 384);
+      std::string b;
+      for (size_t i = 0; i < c.size(); i += 3) {
+        uint32_t v = 0;
+        for (int j = 0; j < 3; ++j) v = v << 8 | (i + j < c.size() ? static_cast<uint8_t>(c[i + j]) : 0);
+        for (int j = 0; j < 4; ++j) b += i + j > c.size() ? '=' : k[v >> (18 - 6 * j) & 63];
+      }
+      phone("{\"t\":\"file\",\"op\":\"data\",\"b64\":\"" + b + "\"}");
+      run(20);
+    }
+    phone("{\"t\":\"file\",\"op\":\"end\"}");
+    run(200);
+    open("sent.epub");
+    check(epub.isOpen() && !epub.error(), "an EPUB sent from the phone opens");
+    linkUp = false; dropFlag = true; run(100);
+    setView(View::Launcher); redraw(); run(100);
+  }
+
   timeoutMinutes = 5; lastActivityMs = millis();
   setView(View::Launcher); redraw(); run(100);
   check(exitOf([] { press(3, 900); run(100); press(3); run(200); }) == "restart", "menu: Restart restarts");

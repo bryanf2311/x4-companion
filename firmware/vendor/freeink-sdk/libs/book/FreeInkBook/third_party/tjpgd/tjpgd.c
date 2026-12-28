@@ -844,7 +844,7 @@ static JRESULT mcu_output (
 			for (iy = 0; iy < my; iy++) {
 				py = jd->mcubuf + iy * 8;
 				if (my == 16) {		/* Double block height? */
-					if (iy >= 8) py += 64;
+					if (iy >= 8 && mx == 16) py += 64;
 				}
 				for (ix = 0; ix < mx; ix++) {
 					if (mx == 16) {					/* Double block width? */
@@ -897,7 +897,7 @@ static JRESULT mcu_output (
 		cr = pc[64] - 128;
 		for (iy = 0; iy < my; iy += 8) {
 			py = jd->mcubuf;
-			if (iy == 8) py += 64 * 2;
+			if (iy == 8) py += 64 * jd->msx;
 			for (ix = 0; ix < mx; ix += 8) {
 				yy = *py;	/* Get Y component */
 				py += 64;
@@ -1013,7 +1013,7 @@ JRESULT jd_prepare (
 			for (i = 0; i < jd->ncomp; i++) {
 				b = seg[7 + 3 * i];							/* Get sampling factor */
 				if (i == 0) {	/* Y component */
-					if (b != 0x11 && b != 0x22 && b != 0x21) {	/* Check sampling factor */
+					if (b != 0x11 && b != 0x22 && b != 0x21 && b != 0x12) {	/* X4 Companion: 4:4:0 too (grayscale output only) */	/* Check sampling factor */
 						return JDR_FMT3;					/* Err: Supports only 4:4:4, 4:2:0 or 4:2:2 */
 					}
 					jd->msx = b >> 4; jd->msy = b & 15;		/* Size of MCU [blocks] */

@@ -243,7 +243,7 @@ final class AppState: ObservableObject {
             activity.end()
         }
         do {
-            let data = try library.deviceText(book)
+            let data = try library.deviceFile(book)
             try await ble.sendFile(name: book.deviceName, data: data) { [weak self] progress in
                 Task { @MainActor in self?.sendProgress = progress }
             }

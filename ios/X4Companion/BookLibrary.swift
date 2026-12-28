@@ -45,6 +45,7 @@ final class BookLibrary: ObservableObject {
                 try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
                 try file.deviceText.write(to: target.appendingPathComponent("device.txt"))
                 try JSONEncoder().encode(file.chapters).write(to: target.appendingPathComponent("chapters.json"))
+                if let original = file.original { try original.write(to: target.appendingPathComponent("book.epub")) }
                 if let cover = file.cover { try cover.write(to: target.appendingPathComponent("cover")) }
             } catch {
                 try? FileManager.default.removeItem(at: target)
@@ -54,7 +55,8 @@ final class BookLibrary: ObservableObject {
         }.value
         books.insert(Book(id: id, title: file.title, author: file.author, addedAt: Date(),
                           chapterCount: file.chapters.count, textBytes: file.deviceText.count,
-                          deviceName: Self.deviceName(file.title, taken: Set(books.map { $0.deviceName }))),
+                          deviceName: Self.deviceName(file.title, type: file.original == nil ? "txt" : "epub",
+                                                      taken: Set(books.map { $0.deviceName }))),
                      at: 0)
         save()
     }
@@ -73,8 +75,10 @@ final class BookLibrary: ObservableObject {
         try? FileManager.default.removeItem(at: directory(id))
     }
 
-    func deviceText(_ book: Book) throws -> Data {
-        try Data(contentsOf: directory(book.id).appendingPathComponent("device.txt"))
+    /// What goes to the X4 under `book.deviceName`.
+    func deviceFile(_ book: Book) throws -> Data {
+        let name = book.deviceName.hasSuffix(".epub") ? "book.epub" : "device.txt"
+        return try Data(contentsOf: directory(book.id).appendingPathComponent(name))
     }
 
     func coverURL(_ id: UUID) -> URL { directory(id).appendingPathComponent("cover") }
@@ -96,17 +100,17 @@ final class BookLibrary: ObservableObject {
     }
 
     /// The X4 allows ASCII letters, digits, ".", "-" and "_", at most 40 characters. It shows "_" as a space.
-    nonisolated static func deviceName(_ title: String, taken: Set<String>) -> String {
+    nonisolated static func deviceName(_ title: String, type: String = "txt", taken: Set<String>) -> String {
         let plain = title.folding(options: [.diacriticInsensitive, .widthInsensitive], locale: nil)
         let words = plain.replacingOccurrences(of: "’", with: "").replacingOccurrences(of: "'", with: "")
             .split { !($0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-")) }
         let joined = words.joined(separator: "_")
         let stem = joined.isEmpty ? "Book"
             : String(joined.prefix(32)).trimmingCharacters(in: CharacterSet(charactersIn: "_-"))
-        var name = stem + ".txt"
+        var name = "\(stem).\(type)"
         var number = 2
         while taken.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
-            name = "\(stem)_\(number).txt"
+            name = "\(stem)_\(number).\(type)"
             number += 1
         }
         return name

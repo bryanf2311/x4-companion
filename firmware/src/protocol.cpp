@@ -24,6 +24,7 @@ AppStore gApps;
 namespace {
 
 constexpr uint32_t kMaxBookBytes = 4u * 1024u * 1024u;
+constexpr uint32_t kMaxEpubBytes = 16u * 1024u * 1024u;  // pictures make them big
 
 FsFile xfer;
 bool xferOpen = false;
@@ -55,7 +56,7 @@ bool endsWithCI(const char* s, const char* suffix) {
   return true;
 }
 
-// Book names: letters, digits, '.', '-', '_' (no spaces, no leading dot), .txt or .md.
+// Book names: letters, digits, '.', '-', '_' (no spaces, no leading dot), .epub, .txt or .md.
 bool validBookName(const char* name) {
   size_t n = strlen(name);
   if (n < 4 || n > 40 || name[0] == '.') return false;
@@ -63,7 +64,7 @@ bool validBookName(const char* name) {
     unsigned char c = static_cast<unsigned char>(name[i]);
     if (!(isalnum(c) || c == '.' || c == '-' || c == '_')) return false;
   }
-  return endsWithCI(name, ".txt") || endsWithCI(name, ".md");
+  return endsWithCI(name, ".epub") || endsWithCI(name, ".txt") || endsWithCI(name, ".md");
 }
 
 // App and item ids are used in JSON replies, so keep them to a safe character set.
@@ -156,8 +157,8 @@ void handleFile(JsonDocument& doc, Result& r) {
       SdMan.ensureDirectoryExists("/apps");
       snprintf(xferPath, sizeof xferPath, "%s", kIncomingBundle);
     } else {
-      if (!validBookName(name)) return setErr(r, "name must be letters, digits, . - _ and end in .txt or .md");
-      if (size == 0 || size > kMaxBookBytes) return setErr(r, "size out of range");
+      if (!validBookName(name)) return setErr(r, "name must be letters, digits, . - _ and end in .epub, .txt or .md");
+      if (size == 0 || size > (endsWithCI(name, ".epub") ? kMaxEpubBytes : kMaxBookBytes)) return setErr(r, "size out of range");
       SdMan.ensureDirectoryExists("/books");
       snprintf(xferPath, sizeof xferPath, "/books/%s", name);
     }

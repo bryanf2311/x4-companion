@@ -61,6 +61,7 @@
 #include "net.h"
 #include "pager.h"
 #include "protocol.h"
+#include "reader.h"
 #include "relay.h"
 #include "text.h"
 
@@ -92,7 +93,7 @@ enum : ActionId { ActionSelect = 1 };
 enum class View : uint8_t { Launcher, Books, Book, AppList, AppText, AppStatus, SysStatus, PowerMenu, Light, Off, Store, Settings, App, Update, Wifi, Keyboard, DeleteApp, Home, Detail, DashSettings };
 
 constexpr int kMaxBooks = 24;
-constexpr int kBookLen = 48;
+constexpr int kBookLen = 128;  // EPUBs copied to the card often have long names
 constexpr int kBuiltIns = 4;  // Books, Store, Light, Settings
 constexpr int kMaxEntries = kBuiltIns + kMaxInstalled + kMaxApps;
 constexpr int kBundleIconPx = 48;
@@ -119,8 +120,8 @@ struct CatalogItem {
 // Reader state. Used for books (SD file) and for text apps (RAM body).
 struct Pager {
   TextSource src;
-  char path[80];          // SD path for books
-  char progressPath[96];  // saved position for books
+  char path[144];         // SD path for books
+  char progressPath[160];  // saved position for books
   bool saveProgress = false;
   char title[kTitleLen];
   size_t total = 0;
@@ -245,6 +246,8 @@ uint32_t lastInputMs = 0;
 std::string dashProblem;
 std::string detailText;
 char lastBook[kBookLen] = {};
+EpubReader epub;  // .epub books; text files use the pager
+bool bookIsEpub = false;
 bool forceFull = false;
 
 bool dashConfigured() { return !dset.code.empty() || dset.hasTown(); }
@@ -440,7 +443,7 @@ void refreshBooks() {
     size_t got = f.getName(name, sizeof name);
     f.close();
     if (isDir || got == 0 || name[0] == '.') continue;
-    if (!(endsWithCI(name, ".txt") || endsWithCI(name, ".md"))) continue;
+    if (!(endsWithCI(name, ".txt") || endsWithCI(name, ".md") || endsWithCI(name, ".epub"))) continue;
     copyStr(bookNames[bookCount], name, kBookLen);
     bookCount++;
   }
@@ -538,7 +541,17 @@ void pagerStart(size_t offset) {
   pagerLoad();
 }
 
+void showBusy(const char* title, const char* text);
+void endBusy();
+
+void epubTurn(int delta) {
+  const bool moved = epub.turn(delta);
+  if (busyTitle) endBusy();  // a new chapter had to be laid out
+  else if (moved) redraw();
+}
+
 void pagerNext() {
+  if (view == View::Book && bookIsEpub) return epubTurn(1);
   if (pager.next >= pager.total) return;
   if (pager.idx + 1 < pager.known) {
     pager.idx++;
@@ -558,6 +571,7 @@ void pagerNext() {
 }
 
 void pagerPrev() {
+  if (view == View::Book && bookIsEpub) return epubTurn(-1);
   if (pager.idx > 0) {
     pager.idx--;
     pagerLoad();
@@ -579,6 +593,16 @@ void openBook(int index) {
       p.putString("lastbook", lastBook);
       p.end();
     }
+  }
+  bookIsEpub = endsWithCI(bookFile, ".epub");
+  if (bookIsEpub) {
+    bookTitle(bookFile, pager.title, kTitleLen);
+    showBusy("Opening", pager.title);
+    epub.open(bookFile);
+    endBusy();
+    setView(View::Book);
+    sel = index;
+    return;
   }
   snprintf(pager.path, sizeof pager.path, "/books/%s", bookFile);
   snprintf(pager.progressPath, sizeof pager.progressPath, "/books/.pos/%s.pos", bookFile);
@@ -1010,7 +1034,7 @@ DashView dashView() {
   v.updating = dashUpdating;
   v.asleep = dashAsleep;
   if (lastBook[0] && sdOk) {
-    char path[80];
+    char path[144];
     snprintf(path, sizeof path, "/books/%s", lastBook);
     v.hasBook = SdMan.exists(path);
   }
@@ -1575,7 +1599,7 @@ void renderBooks(UiApp::ScreenType& screen) {
   drawHeader(screen, "Books", bookCount ? note : nullptr);
   if (bookCount == 0) {
     drawNotice(screen, kIconBookOpen, sdOk ? "No books yet" : "No SD card",
-               sdOk ? "Send a .txt or .md file from the phone app, or copy one into /books on the SD card."
+               sdOk ? "Send an EPUB or text file from the phone app, or copy one into /books on the SD card."
                     : "Insert an SD card and restart.");
     return;
   }
@@ -1589,16 +1613,27 @@ void renderBooks(UiApp::ScreenType& screen) {
   });
 }
 
-void renderPager(UiApp::ScreenType& screen) {
+// The reader's frame: back arrow, title, percentage and progress bar.
+void drawReaderChrome(UiApp::ScreenType& screen, const char* title, int pct) {
   const int right = screenWidth() - kReaderMargin;
   icon(screen, kIconChevronLeft, kReaderMargin + 4, 32, Color::Black);
   char note[12];
+  snprintf(note, sizeof note, "%d%%", pct);
+  text(screen, rect(right - 70, 18, 70, 28), note, FontSmall, TextAlign::Right);
+  text(screen, rect(kReaderMargin + 28, 18, right - 80 - kReaderMargin - 28, 28), title, FontSmall);
+
+  const int bar = screenHeight() - 18;
+  screen.target().fill(rect(kReaderMargin, bar + 1, right - kReaderMargin, 2), Paint::solid(Color::Black));
+  screen.target().fill(rect(kReaderMargin, bar - 1, (right - kReaderMargin) * pct / 100, 6),
+                       Paint::solid(Color::Black), 3);
+}
+
+void renderPager(UiApp::ScreenType& screen) {
+  const int right = screenWidth() - kReaderMargin;
   const int pct = pager.total == 0 || pager.next >= pager.total
                       ? 100
                       : static_cast<int>(static_cast<uint64_t>(pager.next) * 100 / pager.total);
-  snprintf(note, sizeof note, "%d%%", pct);
-  text(screen, rect(right - 70, 18, 70, 28), note, FontSmall, TextAlign::Right);
-  text(screen, rect(kReaderMargin + 28, 18, right - 80 - kReaderMargin - 28, 28), pager.title, FontSmall);
+  drawReaderChrome(screen, pager.title, pct);
 
   int y = kReaderTop;
   char line[256];
@@ -1612,11 +1647,13 @@ void renderPager(UiApp::ScreenType& screen) {
     y += kReaderPitch;
     p += end ? len + 1 : len;
   }
+}
 
-  const int bar = screenHeight() - 18;
-  screen.target().fill(rect(kReaderMargin, bar + 1, right - kReaderMargin, 2), Paint::solid(Color::Black));
-  screen.target().fill(rect(kReaderMargin, bar - 1, (right - kReaderMargin) * pct / 100, 6),
-                       Paint::solid(Color::Black), 3);
+void renderEpub(UiApp::ScreenType& screen) {
+  drawReaderChrome(screen, *epub.title() ? epub.title() : pager.title, epub.percent());
+  epub.draw(display.getFrameBuffer(), display.getDisplayWidth(), display.getDisplayHeight(),
+            display.getDisplayWidthBytes());
+  if (epub.error()) drawNotice(screen, kIconBookOpen, "Can't show this", epub.error());
 }
 
 void renderAppList(UiApp::ScreenType& screen) {
@@ -1883,6 +1920,9 @@ void screenFn(UiApp::ScreenType& screen, void*) {
     case View::DashSettings: renderDashSettings(screen); break;
     case View::Books: renderBooks(screen); break;
     case View::Book:
+      if (bookIsEpub) renderEpub(screen);
+      else renderPager(screen);
+      break;
     case View::Detail:
     case View::AppText: renderPager(screen); break;
     case View::AppList: renderAppList(screen); break;
@@ -2271,6 +2311,11 @@ void handleIncoming() {
     if (r.netTest) testWifi();
     if (r.filesChanged) {
       refreshBooks();
+      if (view == View::Book && bookIsEpub) {  // the open book may have been replaced
+        epub.open(bookFile);
+        if (busyTitle) endBusy();
+        redraw();
+      }
       if (view == View::Books && sel >= bookCount) sel = 0;
       if (view == View::Home || view == View::Launcher || view == View::Books || view == View::SysStatus) redraw();
     }
@@ -2322,6 +2367,7 @@ void setup() {
       p.end();
     }
   }
+  epub.setBusy([] { showBusy("Books", "Preparing the next chapter..."); });
   loadDashCache();                  // yesterday's screen at once, then fetch
   dashPending = dashConfigured();
   lastActivityMs = millis();
@@ -2377,6 +2423,8 @@ void loop() {
   InputEvent ev;
   while (xQueueReceive(inputQueue, &ev, 0) == pdTRUE) handleInput(ev);
 
+  // Give the reader's memory back once the book is left (the power menu returns to it).
+  if (epub.isOpen() && view != View::Book && view != View::PowerMenu) epub.close();
   drawIfDirty();
   if (view == View::Home && !busyTitle && dashConfigured()) {
     if (millis() - dashTriedAt > kDashEveryMs && dashTriedAt) dashPending = true;
