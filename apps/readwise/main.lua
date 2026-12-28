@@ -14,6 +14,7 @@ local lists = {}               -- per location: items, pending, cursor, first, l
 local art = nil                -- article being read: id, title, site, n, total, text
 local saving = nil             -- article being saved to Books: id, name, n, total
 local saveNote = nil           -- last save result, shown on the Save button
+local picked = nil             -- Feed item held down: the save-or-delete page
 
 local function loc() return TABS[tab].id end
 
@@ -149,8 +150,15 @@ local function drawTabs()
 end
 
 local function navButton(x, label)
-  ui.rect(x, 684, 210, 96, { radius = 14, width = 2 })
-  ui.text(x, 712, 210, 40, label, { font = "body", align = "center" })
+  ui.rect(x, 736, 110, 50, { radius = 12, width = 2 })
+  ui.text(x, 748, 110, 28, label, { font = "small", align = "center" })
+end
+
+-- Which small page button was tapped, with some room around it: "prev", "next" or nil.
+local function navAt(x, y)
+  if y < 722 then return nil end
+  if x < 160 then return "prev" elseif x >= 320 then return "next" end
+  return nil
 end
 
 local function drawList()
@@ -178,11 +186,11 @@ local function drawList()
     end
   end
   local pc = math.max(1, math.ceil(#s.items / PER_PAGE))
-  ui.text(20, 644, 440, 28, "Page " .. s.page .. " of " .. pc, { font = "small", align = "center" })
+  ui.text(160, 748, 160, 28, "Page " .. s.page .. " of " .. pc, { font = "small", align = "center" })
   navButton(20, "Prev")
   local nextLabel = "End"
   if s.page < pc then nextLabel = "Next" elseif s.cursor then nextLabel = "More" end
-  navButton(250, nextLabel)
+  navButton(350, nextLabel)
 end
 
 local function drawArticle()
@@ -196,14 +204,55 @@ local function drawArticle()
   end
   local label = saveNote or "Save to Books"
   if saving then label = "Saving " .. saving.n .. " of " .. saving.total end
-  ui.rect(20, 586, 440, 72, { radius = 14, width = 2, fill = saving ~= nil })
-  ui.text(20, 604, 440, 36, label, { font = "body", align = "center", color = saving and "white" or "black" })
+  ui.rect(20, 640, 440, 64, { radius = 14, width = 2, fill = saving ~= nil })
+  ui.text(20, 654, 440, 36, label, { font = "body", align = "center", color = saving and "white" or "black" })
   navButton(20, "Prev")
-  navButton(250, "Next")
+  navButton(350, "Next")
+end
+
+local function choice(y, label, filled)
+  ui.rect(40, y, 400, 84, { radius = 16, width = 2, fill = filled })
+  ui.text(40, y + 24, 400, 36, label, { font = "body", align = "center", color = filled and "white" or "black" })
+end
+
+local function drawChoose()
+  ui.text(30, 130, 420, 110, picked.item.title, { font = "body", align = "center", lines = 3 })
+  ui.text(30, 260, 420, 60, picked.note, { font = "small", align = "center", lines = 2 })
+  if picked.busy then return end
+  choice(340, "Save to Inbox", true)
+  choice(450, "Delete", false)
+  choice(560, "Cancel", false)
+end
+
+-- Move a Feed item to the Inbox, or delete it from Readwise.
+local function act(command)
+  if not phone.connected() then
+    picked.note = "Connect your iPhone first."
+  else
+    picked.busy = true
+    picked.note = command == "delete" and "Deleting..." or "Saving to Inbox..."
+    phone.send({ c = command, id = picked.item.id })
+  end
+  ui.redraw()
+end
+
+local function dropItem(l, id)
+  local s = listOf(l)
+  for i, it in ipairs(s.items) do
+    if it.id == id then
+      table.remove(s.items, i)
+      break
+    end
+  end
+  s.page = math.min(s.page, math.max(1, math.ceil(#s.items / PER_PAGE)))
+  saveCache(l)
 end
 
 function draw()
-  if view == "article" and art then
+  if view == "choose" and picked then
+    ui.header("Feed item")
+    drawChoose()
+  elseif view == "article" and art then
     ui.header(shorten(art.title or "Article", 26))
     drawArticle()
   else
@@ -216,6 +265,7 @@ end
 
 function on_open()
   view = "list"
+  picked = nil
   art = nil
   saving = nil
   saveNote = nil
@@ -300,7 +350,26 @@ function on_message(d)
       art.text = d.text or ""
       ui.redraw()
     end
+  elseif d.k == "moved" or d.k == "deleted" then
+    dropItem("feed", d.id)
+    if d.k == "moved" then
+      listOf("new").loaded = false  -- fetched again when the Inbox is opened
+      status = "Saved to Inbox"
+    else
+      status = "Deleted"
+    end
+    if picked and picked.item.id == d.id then
+      picked = nil
+      view = "list"
+    end
+    ui.redraw()
   elseif d.k == "err" then
+    if view == "choose" and picked and picked.busy then
+      picked.busy = false
+      picked.note = d.msg or "Error"
+      ui.redraw()
+      return
+    end
     busy = false
     if pendingLoc then
       local s = listOf(pendingLoc)
@@ -320,15 +389,44 @@ function on_message(d)
   end
 end
 
+function on_hold(x, y)
+  if view ~= "list" or loc() ~= "feed" or busy then return end
+  local s = listOf("feed")
+  for i = 0, PER_PAGE - 1 do
+    local y0 = 200 + i * 110
+    if y >= y0 and y < y0 + 104 then
+      local item = s.items[(s.page - 1) * PER_PAGE + i + 1]
+      if item then
+        picked = { item = item, note = "", busy = false }
+        view = "choose"
+        ui.redraw()
+      end
+      return
+    end
+  end
+end
+
 function on_tap(x, y)
+  if view == "choose" then
+    if picked.busy then return end
+    if y >= 340 and y < 424 then
+      act("move")
+    elseif y >= 450 and y < 534 then
+      act("delete")
+    elseif y >= 560 and y < 644 then
+      picked = nil
+      view = "list"
+      ui.redraw()
+    end
+    return
+  end
   if view == "article" then
-    if y >= 586 and y < 658 then
+    if y >= 640 and y < 704 then
       saveToBooks()
       return
     end
-    if y >= 684 and y < 780 and art then
-      if x < 240 then turn(art.n - 1) else turn(art.n + 1) end
-    end
+    local nav = navAt(x, y)
+    if nav and art then turn(art.n + (nav == "prev" and -1 or 1)) end
     return
   end
 
@@ -352,9 +450,10 @@ function on_tap(x, y)
     end
   end
 
-  if y >= 684 and y < 780 then
+  local nav = navAt(x, y)
+  if nav then
     local pc = math.max(1, math.ceil(#s.items / PER_PAGE))
-    if x < 240 then
+    if nav == "prev" then
       if s.page > 1 then
         s.page = s.page - 1
         ui.redraw()
@@ -369,6 +468,7 @@ function on_tap(x, y)
 end
 
 function on_button(name)
+  if view == "choose" then return end
   if view == "article" then
     if name == "left" then turn(art.n - 1) elseif name == "right" then turn(art.n + 1) end
   else
@@ -377,6 +477,12 @@ function on_button(name)
 end
 
 function on_back()
+  if view == "choose" then
+    view = "list"
+    picked = nil
+    ui.redraw()
+    return true
+  end
   if view == "article" then
     view = "list"
     art = nil

@@ -314,6 +314,11 @@ void handleLine(const Line& line, Result& r) {
     relaySetCapable(doc["relay"] | false);
     return;
   }
+  if (!strcmp(t, "hl_ack")) {  // no reply: the answer is the next highlight
+    r.hlAck = doc["id"] | 0u;
+    r.hlOk = doc["ok"] | false;
+    return;
+  }
   if (!strcmp(t, "file")) return handleFile(doc, r);
   if (!strcmp(t, "open")) return handleOpen(doc, r);
   if (!strcmp(t, "rm")) return handleRemove(doc, r);

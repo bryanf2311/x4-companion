@@ -39,6 +39,7 @@ final class AppState: ObservableObject {
 
     private static let installedKey = "x4.installed"
     private var refreshing = false
+    private var sendingHighlights: Set<Int> = []
     private var host: PhoneAppHost!
     private var relay: NetRelay!
 
@@ -71,6 +72,33 @@ final class AppState: ObservableObject {
 
     // MARK: - Device events
 
+    /// The X4 sends the next highlight only after this one is acknowledged.
+    private func syncHighlight(_ highlight: DeviceHighlight) {
+        // It may send one again while it is still on its way.
+        guard !sendingHighlights.contains(highlight.id) else { return }
+        sendingHighlights.insert(highlight.id)
+        let activity = BackgroundActivity("x4-highlight")
+        Task { [weak self] in
+            let outcome = await HighlightSync.send(highlight)
+            defer { activity.end() }
+            guard let self else { return }
+            self.sendingHighlights.remove(highlight.id)
+            var accepted = true
+            switch outcome {
+            case .sent:
+                self.note("Highlight sent to Readwise")
+            case .refused(let code):
+                self.note("Readwise refused a highlight (\(code)). It is still saved on the X4.")
+            case .later(let why):
+                accepted = false
+                self.note("Highlight not sent: \(why)")
+            }
+            if let line = BLEClient.encode(["t": "hl_ack", "id": highlight.id, "ok": accepted]) {
+                self.ble.sendLine(line)
+            }
+        }
+    }
+
     private func handle(_ event: DeviceEvent) {
         switch event {
         case .ready:
@@ -82,6 +110,8 @@ final class AppState: ObservableObject {
             relay.ack(id: id, seq: seq)
         case .netCancel(let id):
             relay.cancel(id: id)
+        case .highlight(let highlight):
+            syncHighlight(highlight)
         case .disconnected:
             relay.finish()
         case .hello(let hello):

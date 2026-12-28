@@ -34,6 +34,7 @@ class LuaApp {
   void draw(freeink::ui::DrawTarget& target);
   void button(const char* name);
   void tap(int x, int y);
+  void hold(int x, int y);  // a touch held still
   bool back();  // true: the app handled it and stays open
   void message(const std::string& json);
   void phone(bool connected);

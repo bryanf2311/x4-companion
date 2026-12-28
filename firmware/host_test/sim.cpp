@@ -202,37 +202,103 @@ int main(int, char** argv) {
   step("Right turns the page", View::Book, [] { press(7); });
   shot("05-book-page-2");
   step("Left turns back", View::Book, [] { press(0); });
-  step("tap right half turns the page", View::Book, [] { tap(400, 500); });
-  step("tap left half turns back", View::Book, [] { tap(100, 500); });
+  step("tap the right edge turns the page", View::Book, [] { tap(420, 500); });
+  step("tap the left edge turns back", View::Book, [] { tap(60, 500); });
 
-  // The pages together must hold the whole book.
-  std::string all = pager.text;
-  std::vector<size_t> starts{pager.starts[pager.idx]};
-  while (pager.next < pager.total) { pagerNext(); all += pager.text; starts.push_back(pager.starts[pager.idx]); }
-  // Compare with the source, ignoring how lines were broken.
-  const auto words = [](const std::string& t) {
+  // The pages together must hold the whole text.
+  const auto squeeze = [](const std::string& t) {
     std::string o;
-    for (char c : t) {
-      if (c == '\n' || c == '\r') c = ' ';
-      if (c != ' ' || (!o.empty() && o.back() != ' ')) o += c;
-    }
-    while (!o.empty() && o.back() == ' ') o.pop_back();
+    for (char c : t) if (c != ' ' && c != '\n' && c != '\r' && c != '-') o += c;
     return o;
   };
-  static char expected[100000];
-  copyDisplay(expected, book.c_str(), sizeof expected);
-  const bool complete = words(all) == words(expected);
-  char msg[80]; snprintf(msg, sizeof msg, "no text lost or repeated over %d pages", static_cast<int>(starts.size()));
-  check(complete, msg);
-  check(all.find('?') == std::string::npos && all.find("\"quoted\" caf\xC3\xA9") != std::string::npos, "quotes and accents are readable");
-  pagerStart(starts[3]); saveProgress(); redraw(); run(50);
+  std::string all = epub.pageText();
+  int pages = 1;
+  while (epub.turn(1)) { redraw(); drawIfDirty(); all += " " + epub.pageText(); ++pages; }
+  char msg[80]; snprintf(msg, sizeof msg, "no text lost or repeated over %d pages", pages);
+  check(squeeze(all) == squeeze(book), msg);
+  check(epub.percent() == 100, "the last page is 100%");
+  epub.goPercent(30); redraw(); run(100);
+  const int spot = epub.percent();
+  const std::string there = epub.pageText();
+  check(spot >= 25 && spot <= 40, "Go to 30% lands there");
   step("swipe right leaves the book", View::Books, [] { swipe(80, 380, 400); });
   step("book reopens at the saved page", View::Book, [] { tap(200, rowY(0, kS)); });
-  check(pager.starts[pager.idx] == starts[3], "saved position restored");
-  step("previous page works after reopening", View::Book, [] { press(0); });
-  check(pager.starts[0] < starts[3] && pager.next >= starts[3], "previous page joins up");
-  for (int i = 0; i < 8; ++i) { pagerPrev(); }
-  check(pager.starts[0] == 0, "can page back to the beginning");
+  check(epub.percent() == spot && epub.pageText() == there, "saved position restored");
+
+  // ---- bookmarks ----
+  step("tap the top right bookmarks the page", View::Book, [] { tap(440, 30); });
+  check(epub.bookmarked() && epub.marks(kBookmarks).size() == 1, "bookmarked");
+  shot("50-bookmarked");
+  step("the middle opens the menu", View::BookMenu, [] { tap(240, 400); });
+  shot("51-book-menu");
+  step("Back closes it", View::Book, [] { tap(30, 40); });
+  press(7); press(7);
+  check(!epub.bookmarked(), "another page is not bookmarked");
+  tap(240, 400);
+  step("Bookmarks lists it", View::BookList, [] { tap(200, rowY(2, kS)); });
+  shot("52-bookmarks");
+  step("and jumps to it", View::Book, [] { tap(200, rowY(0, kS)); });
+  check(epub.bookmarked() && epub.pageText() == there, "on the bookmarked page");
+
+  // ---- highlights ----
+  const auto holdAt = [](int x, int y) { place(x, y); gTouch.down = true; run(900); gTouch.down = false; run(60); };
+  step("holding a sentence selects it", View::Book, [&] { holdAt(150, 300); });
+  check(epub.selecting(), "selecting");
+  shot("53-selecting");
+  step("a tap further on stretches it", View::Book, [] { tap(300, 500); });
+  step("Cancel drops it", View::Book, [] { tap(60, 30); });
+  check(!epub.selecting() && epub.marks(kHighlights).empty(), "nothing saved");
+  holdAt(150, 300);
+  step("Highlight saves it", View::Book, [] { tap(350, 30); });
+  check(!epub.selecting() && epub.marks(kHighlights).size() == 1 && outboxCount() == 1, "saved and waiting for the phone");
+  const std::string said = epub.marks(kHighlights)[0].text;
+  check(said.size() > 20 && squeeze(there).find(squeeze(said)) != std::string::npos, "the highlight is the page's own words");
+  printf("      highlighted: %s\n", said.c_str());
+  check(epub.highlightAt(150, 300) == epub.marks(kHighlights)[0].id, "and is found under the finger");
+  shot("54-highlighted");
+  {
+    std::lock_guard<std::mutex> g(bleM); fromDevice.clear();
+  }
+  linkUp = connectFlag = true; run(100);
+  phone("{\"t\":\"ping\",\"relay\":true}");
+  run(200);
+  uint32_t id = 0;
+  {
+    std::lock_guard<std::mutex> g(bleM);
+    for (const std::string& l : fromDevice) {
+      JsonDocument d;
+      if (!deserializeJson(d, l) && std::string(d["t"] | "") == "highlight") {
+        id = d["id"];
+        check(std::string(d["text"] | "") == said && std::string(d["cat"] | "") == "articles", "the phone gets the highlight");
+      }
+    }
+  }
+  check(id != 0, "sent on connect");
+  phone("{\"t\":\"hl_ack\",\"id\":" + std::to_string(id) + ",\"ok\":false}");
+  run(100);
+  check(outboxCount() == 1, "kept when Readwise did not take it");
+  phone("{\"t\":\"hl_ack\",\"id\":" + std::to_string(id) + ",\"ok\":true}");
+  run(100);
+  check(outboxCount() == 0 && epub.marks(kHighlights).size() == 1, "cleared from the queue once it has");
+  linkUp = false; dropFlag = true; run(100);
+  step("holding a highlight offers to remove it", View::Book, [&] { holdAt(150, 300); });
+  shot("55-remove-highlight");
+  step("Remove highlight", View::Book, [] { tap(350, 30); });
+  check(epub.marks(kHighlights).empty() && epub.highlightAt(150, 300) == 0, "gone");
+
+  // ---- text settings ----
+  tap(240, 400);
+  step("Text settings", View::BookStyle, [] { tap(200, rowY(5, kS)); });
+  step("bigger text", View::BookStyle, [] { tap(200, rowY(0, kS)); });
+  shot("56-text-settings");
+  check(readerStyle.size == 3, "size kept");
+  tap(30, 40);
+  step("back to the page", View::Book, [] { tap(30, 40); });
+  check(abs(epub.percent() - spot) <= 8 && !epub.error(), "about the same place at the new size");
+  shot("57-large-text");
+  readerStyle = ReaderStyle{};
+  reopenBook(); redraw(); run(100);
+
   step("header arrow goes back", View::Books, [] { tap(30, 40); });
   step("Home goes to the dashboard", View::Home, [] { home(); });
   apps();
@@ -694,6 +760,106 @@ int main(int, char** argv) {
   xSemaphoreGive(i2cLock);
   shot("39-asleep-plain");
   idleAsleep = false; dset.sleepShowsDash = true; dashSaveSettings(dset);
+
+  // ---- EPUB books ----
+  {
+    const auto open = [](const char* name) {
+      setView(View::Books); refreshBooks(); redraw(); run(100);
+      for (int i = 0; i < bookCount; ++i) if (!strcmp(bookNames[i], name)) openBook(i);
+      run(200);
+    };
+    const auto put = [](const char* name) {
+      std::filesystem::copy_file(outDir + "/epubs/" + name, gSdRoot + "/books/" + name,
+                                 std::filesystem::copy_options::overwrite_existing);
+    };
+    for (auto& e : std::filesystem::directory_iterator(gSdRoot + "/books"))
+      if (e.is_regular_file()) std::filesystem::remove(e.path());
+    for (const char* n : {"good.epub", "torn.epub", "drm.epub", "junk.epub"}) put(n);
+
+    open("good.epub");
+    check(view == View::Book && epub.isOpen() && !epub.error(), "an EPUB opens");
+    check(!strcmp(epub.title(), "A Test Book"), "with its own title");
+    shot("40-epub");
+    step("Right turns an EPUB page", View::Book, [] { press(7); });
+    shot("41-epub-page-2");
+    step("Left turns back", View::Book, [] { press(0); });
+    step("Left on the first page stays put", View::Book, [] { press(0); }, false);
+    step("tap the right edge turns the page", View::Book, [] { tap(420, 500); });
+    int pages = 2, last = 0;
+    bool rising = true;
+    while (true) {
+      const int before = display.refreshes;
+      press(7); run(60);
+      if (display.refreshes == before) break;
+      rising = rising && epub.percent() >= last;
+      last = epub.percent();
+      ++pages;
+    }
+    check(pages > 4 && rising && last == 100 && !epub.error(), "pages run to the end, across chapters, to 100%");
+    shot("42-epub-last-page");
+    step("Left goes back over the empty chapter", View::Book, [] { press(0); });
+    const int saved = epub.percent();
+    step("leaving goes to Books", View::Books, [] { swipe(80, 380, 400); });
+    check(!epub.isOpen(), "and gives the memory back");
+    open("good.epub");
+    check(epub.percent() == saved, "it reopens at the saved place");
+    step("the power menu over a book", View::PowerMenu, [] { press(3, 900); });
+    step("Cancel returns to the same page", View::Book, [] { tap(200, rowY(2, kS)); });
+    check(epub.isOpen() && epub.percent() == saved, "still open there");
+    check(std::filesystem::exists(gSdRoot + "/books/.cache/good.epub"), "pages are cached on the card");
+
+    open("good.epub");
+    check(epub.tocCount() == 2, "the contents are read");
+    tap(240, 400);
+    step("Contents", View::BookList, [] { tap(200, rowY(0, kS)); });
+    shot("58-contents");
+    step("an entry jumps there", View::Book, [] { tap(200, rowY(1, kS)); });
+    check(epub.pageText().find("The end of the book.") != std::string::npos, "at the second chapter");
+
+    open("torn.epub");
+    check(!epub.error(), "a book with a damaged chapter opens");
+    press(7); run(100);
+    check(epub.error() != nullptr && view == View::Book, "the damaged chapter says so");
+    shot("43-epub-damaged-chapter");
+    press(7); run(100);
+    check(!epub.error() && epub.percent() == 100, "and can be paged past");
+    press(0); run(100);
+    check(epub.error() != nullptr, "and back");
+    press(0); run(100);
+    check(!epub.error(), "to the chapter before it");
+
+    open("drm.epub");
+    check(epub.error() && strstr(epub.error(), "DRM"), "a protected book is explained");
+    shot("44-epub-drm");
+    step("a turn does nothing there", View::Book, [] { press(7); }, false);
+    open("junk.epub");
+    check(epub.error() != nullptr, "junk is refused");
+    step("and Back still works", View::Books, [] { tap(30, 40); });
+
+    // Sent from the phone.
+    std::ifstream in(outDir + "/epubs/good.epub", std::ios::binary);
+    const std::string data((std::istreambuf_iterator<char>(in)), {});
+    linkUp = connectFlag = true; run(100);
+    phone("{\"t\":\"file\",\"op\":\"begin\",\"name\":\"sent.epub\",\"size\":" + std::to_string(data.size()) + "}");
+    static const char* k = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (size_t at = 0; at < data.size(); at += 384) {
+      const std::string c = data.substr(at, 384);
+      std::string b;
+      for (size_t i = 0; i < c.size(); i += 3) {
+        uint32_t v = 0;
+        for (int j = 0; j < 3; ++j) v = v << 8 | (i + j < c.size() ? static_cast<uint8_t>(c[i + j]) : 0);
+        for (int j = 0; j < 4; ++j) b += i + j > c.size() ? '=' : k[v >> (18 - 6 * j) & 63];
+      }
+      phone("{\"t\":\"file\",\"op\":\"data\",\"b64\":\"" + b + "\"}");
+      run(20);
+    }
+    phone("{\"t\":\"file\",\"op\":\"end\"}");
+    run(200);
+    open("sent.epub");
+    check(epub.isOpen() && !epub.error(), "an EPUB sent from the phone opens");
+    linkUp = false; dropFlag = true; run(100);
+    setView(View::Launcher); redraw(); run(100);
+  }
 
   timeoutMinutes = 5; lastActivityMs = millis();
   setView(View::Launcher); redraw(); run(100);

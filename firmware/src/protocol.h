@@ -26,6 +26,8 @@ struct Result {
   bool netTest = false;        // ... and there is a network to try
   bool wantOta = false;        // phone asked for the update screen
   bool dashChanged = false;    // the phone sent the brief code, a town or the time
+  uint32_t hlAck = 0;          // the highlight the phone answered for
+  bool hlOk = false;           // ... and Readwise took it
 };
 
 void handleLine(const Line& line, Result& r);

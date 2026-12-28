@@ -1,7 +1,7 @@
 // Runs one .xte bundle through the firmware's real installer and Lua host, and
 // saves what the X4 would show. Used by tools/preview.py.
 //   preview <work dir> <step>...
-// Steps: shot | left | right | back | tap:X,Y | msg:JSON | connected | disconnected | wait:MS
+// Steps: shot | left | right | back | tap:X,Y | hold:X,Y | msg:JSON | connected | disconnected | wait:MS
 #include <Arduino.h>
 #include <FreeInkUIDisplayTarget.h>
 #include <SDCardManager.h>
@@ -87,6 +87,8 @@ int main(int argc, char** argv) {
       if (!app.back()) printf("back: the app would close\n");
     } else if (sscanf(step.c_str(), "tap:%d,%d", &x, &y) == 2) {
       app.tap(x, y);
+    } else if (sscanf(step.c_str(), "hold:%d,%d", &x, &y) == 2) {
+      app.hold(x, y);
     } else if (step.rfind("msg:", 0) == 0) {
       app.message(step.substr(4));
     } else if (step == "connected" || step == "disconnected") {

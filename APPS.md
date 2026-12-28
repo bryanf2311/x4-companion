@@ -36,7 +36,7 @@ The public key that verifies bundles and firmware is in `firmware/src/pubkey.h` 
 
 The app may define these callbacks, all optional except `draw`:
 
-`draw()`, `on_open()`, `on_close()`, `on_button(name)` (`"left"`, `"right"`), `on_tap(x, y)`, `on_back()` (return true to keep the app open), `on_message(data)` (from `phone.js`), `on_phone(connected)`, `on_timer()`.
+`draw()`, `on_open()`, `on_close()`, `on_button(name)` (`"left"`, `"right"`), `on_tap(x, y)`, `on_hold(x, y)` (touch held still; firmware 0.6.0), `on_back()` (return true to keep the app open), `on_message(data)` (from `phone.js`), `on_phone(connected)`, `on_timer()`.
 
 The screen is 480 x 800, white when `draw()` starts. Drawing functions work only inside `draw()`.
 

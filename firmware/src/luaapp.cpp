@@ -633,6 +633,14 @@ void LuaApp::tap(int x, int y) {
   });
 }
 
+void LuaApp::hold(int x, int y) {
+  call("on_hold", [&](lua_State* L) {
+    lua_pushinteger(L, x);
+    lua_pushinteger(L, y);
+    return 2;
+  });
+}
+
 bool LuaApp::back() { return call("on_back", noArgs, 1); }
 
 void LuaApp::message(const std::string& json) {

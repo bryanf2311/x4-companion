@@ -1,4 +1,4 @@
-# X4 Companion (v0.4.1)
+# X4 Companion (v0.6.0)
 
 The X4 starts on a **dashboard**: the date, the weather and, later, widgets from your apps.
 Apps is one tap away. Tap a card for the full text. It refreshes the weather at most every
@@ -24,6 +24,9 @@ three hours while it is open, and stays on screen while it sleeps.
   remove it, and to edit its settings (API keys stay in the iPhone's Keychain).
 - **Books:** add `.epub`, `.txt` or `.md` files to the iPhone app. Read them there, or
   send them to the X4's SD card and read with the phone off. Progress is saved per book.
+  On the X4 there is a contents list, bookmarks, highlights, go to, and text settings.
+  Highlights go to Readwise through the iPhone, using the token entered on the Readwise
+  Reader app's page.
 - **Status screen:** firmware version, boot reset reason, last BLE disconnect
   reason, battery, SD, and book count.
 

@@ -13,6 +13,8 @@ x4.onMessage(function (req) {
   if (!req || typeof req !== "object") return;
   if (req.c === "list") return listItems(String(req.loc || "new"), req.cursor || "");
   if (req.c === "read") return readPage(String(req.id || ""), Number(req.n) || 1);
+  if (req.c === "move") return change(String(req.id || ""), "moved");
+  if (req.c === "delete") return change(String(req.id || ""), "deleted");
 });
 
 function fail(msg) {
@@ -131,6 +133,29 @@ function get(url, t, ok) {
     var body;
     try { body = JSON.parse(text); } catch (e) { return fail("Bad reply from Readwise."); }
     ok(body || {});
+  });
+}
+
+// Moves a Feed item to the Inbox ("moved") or deletes it from Readwise ("deleted").
+function change(id, what) {
+  if (!id) return fail("No item selected.");
+  var t = token();
+  if (!t) return fail(NO_TOKEN);
+  var headers = { Authorization: "Token " + t };
+  var url = "https://readwise.io/api/v3/delete/" + encodeURIComponent(id) + "/";
+  var options = { method: "DELETE", headers: headers };
+  if (what === "moved") {
+    headers["Content-Type"] = "application/json";
+    url = "https://readwise.io/api/v3/update/" + encodeURIComponent(id) + "/";
+    options = { method: "PATCH", headers: headers, body: JSON.stringify({ location: "new" }) };
+  }
+  x4.fetch(url, options, function (status, text, error) {
+    if (error) return fail("Can't reach Readwise from the iPhone.");
+    if (status === 401 || status === 403) return fail("Token rejected (" + status + "). Check it in the iPhone app.");
+    if (status === 429) return fail("Readwise rate limit. Wait a minute.");
+    if (status < 200 || status >= 300) return fail("Readwise error " + status);
+    if (article && article.id === id) article = null;
+    x4.send({ k: what, id: id });
   });
 }
 

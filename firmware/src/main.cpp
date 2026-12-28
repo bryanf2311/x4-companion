@@ -59,6 +59,7 @@
 #include "luaapp.h"
 #include "model.h"
 #include "net.h"
+#include "notes.h"
 #include "pager.h"
 #include "protocol.h"
 #include "reader.h"
@@ -83,14 +84,14 @@ using freeink::ui::TextStyle;
 namespace {
 
 #ifndef COMPANION_VERSION
-#define COMPANION_VERSION "0.4.1"
+#define COMPANION_VERSION "0.5.1"
 #endif
 
 enum : ActionId { ActionSelect = 1 };
 
 
 
-enum class View : uint8_t { Launcher, Books, Book, AppList, AppText, AppStatus, SysStatus, PowerMenu, Light, Off, Store, Settings, App, Update, Wifi, Keyboard, DeleteApp, Home, Detail, DashSettings };
+enum class View : uint8_t { Launcher, Books, Book, AppList, AppText, AppStatus, SysStatus, PowerMenu, Light, Off, Store, Settings, App, Update, Wifi, Keyboard, DeleteApp, Home, Detail, DashSettings, BookMenu, BookList, BookStyle };
 
 constexpr int kMaxBooks = 24;
 constexpr int kBookLen = 128;  // EPUBs copied to the card often have long names
@@ -120,9 +121,6 @@ struct CatalogItem {
 // Reader state. Used for books (SD file) and for text apps (RAM body).
 struct Pager {
   TextSource src;
-  char path[144];         // SD path for books
-  char progressPath[160];  // saved position for books
-  bool saveProgress = false;
   char title[kTitleLen];
   size_t total = 0;
   size_t starts[kMaxPages];  // start offset of each page visited
@@ -243,8 +241,15 @@ uint32_t lastInputMs = 0;
 std::string dashProblem;
 std::string detailText;
 char lastBook[kBookLen] = {};
-EpubReader epub;  // .epub books; text files use the pager
-bool bookIsEpub = false;
+EpubReader epub;  // every book; the pager is for app text
+
+// The reader's menu screens.
+enum class BookListKind : uint8_t { Contents, Bookmarks, Highlights, GoTo };
+BookListKind bookListKind = BookListKind::Contents;
+std::vector<Mark> bookMarks;     // the bookmarks or highlights being listed
+int armedMark = -1;              // held down: the next tap deletes it
+uint32_t removeHighlight = 0;    // held on the page
+ReaderStyle readerStyle;
 bool forceFull = false;
 
 bool dashConfigured() { return dset.hasTown(); }
@@ -484,26 +489,6 @@ void sendEvent(const char* app, const char* item) {
 
 // ---------- reader ----------
 
-void saveProgress() {
-  if (!pager.saveProgress || !sdOk) return;
-  FsFile f = SdMan.open(pager.progressPath, O_WRONLY | O_CREAT | O_TRUNC);
-  if (!f) return;
-  char num[24];
-  int n = snprintf(num, sizeof num, "%lu", static_cast<unsigned long>(pager.starts[pager.idx]));
-  f.write(num, n);
-  f.close();
-}
-
-size_t loadProgress(const char* path) {
-  if (!sdOk) return 0;
-  FsFile f = SdMan.open(path, O_RDONLY);
-  if (!f) return 0;
-  char num[24] = {};
-  int n = f.read(num, sizeof num - 1);
-  f.close();
-  return n > 0 ? static_cast<size_t>(strtoul(num, nullptr, 10)) : 0;
-}
-
 // Reader page geometry on the 480x800 portrait frame.
 constexpr int kReaderTop = 72;
 constexpr int kReaderBottom = 40;
@@ -540,13 +525,15 @@ void showBusy(const char* title, const char* text);
 void endBusy();
 
 void epubTurn(int delta) {
+  removeHighlight = 0;
+  const bool was = epub.selecting();
+  epub.clearSelection();
   const bool moved = epub.turn(delta);
   if (busyTitle) endBusy();  // a new chapter had to be laid out
-  else if (moved) redraw();
+  else if (moved || was) redraw();
 }
 
 void pagerNext() {
-  if (view == View::Book && bookIsEpub) return epubTurn(1);
   if (pager.next >= pager.total) return;
   if (pager.idx + 1 < pager.known) {
     pager.idx++;
@@ -561,12 +548,10 @@ void pagerNext() {
     pager.known++;
   }
   pagerLoad();
-  saveProgress();
   redraw();
 }
 
 void pagerPrev() {
-  if (view == View::Book && bookIsEpub) return epubTurn(-1);
   if (pager.idx > 0) {
     pager.idx--;
     pagerLoad();
@@ -574,7 +559,6 @@ void pagerPrev() {
     if (pager.starts[0] == 0) return;
     pagerStart(previousPage(pager.src, pager.starts[0], readerLayout()));
   }
-  saveProgress();
   redraw();
 }
 
@@ -589,28 +573,144 @@ void openBook(int index) {
       p.end();
     }
   }
-  bookIsEpub = endsWithCI(bookFile, ".epub");
-  if (bookIsEpub) {
-    bookTitle(bookFile, pager.title, kTitleLen);
-    showBusy("Opening", pager.title);
-    epub.open(bookFile);
-    endBusy();
-    setView(View::Book);
-    sel = index;
-    return;
-  }
-  snprintf(pager.path, sizeof pager.path, "/books/%s", bookFile);
-  snprintf(pager.progressPath, sizeof pager.progressPath, "/books/.pos/%s.pos", bookFile);
-  pager.src = TextSource{};
-  pager.src.path = pager.path;
-  pager.total = sourceSize(pager.src);
-  pager.saveProgress = true;
   bookTitle(bookFile, pager.title, kTitleLen);
-  size_t start = loadProgress(pager.progressPath);
-  if (start >= pager.total) start = 0;
-  pagerStart(start);
+  showBusy("Opening", pager.title);
+  removeHighlight = 0;
+  epub.setStyle(readerStyle);
+  epub.open(bookFile);
+  endBusy();
   setView(View::Book);
   sel = index;
+}
+
+// ---------- the reader's menu ----------
+
+constexpr int kBookToolbar = 60;  // the strip that holds Cancel and Highlight
+int screenWidth();
+void drawIfDirty();
+
+void openBookMenu() {
+  setView(View::BookMenu);
+  sel = 0;
+}
+
+void openBookList(BookListKind kind) {
+  bookListKind = kind;
+  armedMark = -1;
+  bookMarks.clear();
+  if (kind == BookListKind::Bookmarks) bookMarks = epub.marks(kBookmarks);
+  if (kind == BookListKind::Highlights) bookMarks = epub.marks(kHighlights);
+  setView(View::BookList);
+  sel = kind == BookListKind::Contents ? std::max(0, epub.tocCurrent())
+        : kind == BookListKind::GoTo   ? std::min(9, epub.percent() / 10)
+                                       : 0;
+}
+
+int bookListCount() {
+  if (bookListKind == BookListKind::Contents) return epub.tocCount();
+  if (bookListKind == BookListKind::GoTo) return 10;
+  return static_cast<int>(bookMarks.size());
+}
+
+// Highlights go to Readwise through the iPhone, one at a time; the phone answers
+// each with hl_ack. Whatever is not acknowledged is sent again next time.
+void sendHighlight() {
+  std::string line;
+  if (sdOk && bleConnected() && outboxFirst(line)) sendLine(line.c_str());
+}
+
+void saveReaderStyle() {
+  Preferences p;
+  if (!p.begin("x4", false)) return;
+  p.putInt("rsize", readerStyle.size);
+  p.putInt("rspace", readerStyle.spacing);
+  p.putInt("rmargin", readerStyle.margins);
+  p.putInt("rjust", readerStyle.justify ? 1 : 0);
+  p.end();
+}
+
+// Lays the open book out again, at the same place.
+void reopenBook() {
+  showBusy("Books", "Setting the text...");
+  epub.setStyle(readerStyle);
+  epub.open(bookFile);
+  endBusy();
+}
+
+void activateBook(int i) {
+  if (view == View::BookMenu) {
+    if (i == 0) openBookList(BookListKind::Contents);
+    else if (i == 1) {
+      epub.toggleBookmark();
+      setView(View::Book);
+    } else if (i == 2) openBookList(BookListKind::Bookmarks);
+    else if (i == 3) openBookList(BookListKind::Highlights);
+    else if (i == 4) openBookList(BookListKind::GoTo);
+    else {
+      setView(View::BookStyle);
+      sel = 0;
+    }
+  } else if (view == View::BookStyle) {
+    if (i == 0) readerStyle.size = (readerStyle.size + 1) % 5;
+    else if (i == 1) readerStyle.spacing = (readerStyle.spacing + 1) % 3;
+    else if (i == 2) readerStyle.margins = (readerStyle.margins + 1) % 3;
+    else readerStyle.justify = !readerStyle.justify;
+    saveReaderStyle();
+    reopenBook();
+  } else if (view == View::BookList) {
+    if (i == armedMark) {
+      epub.removeMark(bookListKind == BookListKind::Bookmarks ? kBookmarks : kHighlights, bookMarks[i].id);
+      bookMarks.erase(bookMarks.begin() + i);
+      armedMark = -1;
+      if (sel >= static_cast<int>(bookMarks.size())) sel = std::max(0, static_cast<int>(bookMarks.size()) - 1);
+      redraw();
+      return;
+    }
+    if (bookListKind == BookListKind::Contents) epub.goToc(i);
+    else if (bookListKind == BookListKind::GoTo) epub.goPercent(i * 10);
+    else epub.goMark(bookMarks[i]);
+    if (busyTitle) endBusy();
+    setView(View::Book);
+  }
+}
+
+// A touch held on a page: pick out the sentence, or offer to remove a highlight.
+void holdOnPage(int x, int y) {
+  if (epub.selecting() || removeHighlight || epub.error()) return;
+  removeHighlight = epub.highlightAt(x, y);
+  if (removeHighlight || epub.select(x, y)) redraw();
+}
+
+void tapOnPage(int x, int y) {
+  if (epub.selecting() || removeHighlight) {
+    if (y < kBookToolbar) {  // the top left was "Cancel", handled as Back
+      if (removeHighlight) {
+        epub.removeMark(kHighlights, removeHighlight);
+        removeHighlight = 0;
+      } else if (epub.saveSelection()) {
+        redraw();
+        drawIfDirty();  // show it before writing to the radio
+        sendHighlight();
+        return;
+      }
+    } else if (removeHighlight) {
+      removeHighlight = 0;
+    } else {
+      epub.selectTo(x, y);
+    }
+    redraw();
+    return;
+  }
+  if (y < kBookToolbar && x > screenWidth() * 2 / 3) {
+    epub.toggleBookmark();
+    redraw();
+  } else if (y >= kBookToolbar && x < screenWidth() / 3) {
+    epubTurn(-1);
+  } else if (y >= kBookToolbar && x > screenWidth() * 2 / 3) {
+    epubTurn(1);
+  } else {
+    openBookMenu();
+  }
 }
 
 // ---------- installed apps ----------
@@ -682,7 +782,6 @@ void openTextApp(const AppSlot& a) {
   pager.src.mem = a.body;
   pager.src.memLen = a.bodyLen;
   pager.total = a.bodyLen;
-  pager.saveProgress = false;
   copyStr(pager.title, a.title, kTitleLen);
   pagerStart(0);
   openAppSeq = a.seq;
@@ -760,6 +859,9 @@ int currentListCount() {
     case View::Wifi: return static_cast<int>(networks.size()) + 1 + (wifiSaved.empty() ? 0 : 1);
     case View::Update: return offered.version[0] ? 2 : 0;
     case View::Books: return bookCount;
+    case View::BookMenu: return 6;
+    case View::BookStyle: return 4;
+    case View::BookList: return bookListCount();
     case View::PowerMenu: return kPowerMenuCount;
     case View::AppList: {
       AppSlot* a = gApps.find(appId);
@@ -1144,7 +1246,6 @@ void openDetail() {
   pager.src.mem = detailText.c_str();
   pager.src.memLen = detailText.size();
   pager.total = detailText.size();
-  pager.saveProgress = false;
   copyStr(pager.title, title.c_str(), kTitleLen);
   pagerStart(0);
   fromHome = true;
@@ -1352,7 +1453,26 @@ void goBack() {
     case View::Detail:
       setView(View::Home);
       return;
+    case View::BookMenu:
+      setView(View::Book);
+      return;
+    case View::BookList:
+    case View::BookStyle: {
+      if (view == View::BookList && armedMark >= 0) {
+        armedMark = -1;
+        redraw();
+        return;
+      }
+      openBookMenu();
+      return;
+    }
     case View::Book: {
+      if (epub.selecting() || removeHighlight) {
+        epub.clearSelection();
+        removeHighlight = 0;
+        redraw();
+        return;
+      }
       if (fromHome) {
         fromHome = false;
         setView(View::Home);
@@ -1605,11 +1725,102 @@ void renderPager(UiApp::ScreenType& screen) {
   }
 }
 
+void toolbarButton(UiApp::ScreenType& screen, Rect r, const char* label, bool filled) {
+  if (filled) screen.target().fill(r, Paint::solid(Color::Black), 12);
+  else screen.target().stroke(r, Paint::solid(Color::Black), 2, 12);
+  text(screen, r, label, FontSmall, TextAlign::Center, filled ? Color::White : Color::Black);
+}
+
 void renderEpub(UiApp::ScreenType& screen) {
-  drawReaderChrome(screen, *epub.title() ? epub.title() : pager.title, epub.percent());
+  const bool toolbar = epub.selecting() || removeHighlight;
+  const char* title = *epub.title() ? epub.title() : pager.title;
+  drawReaderChrome(screen, toolbar ? "" : title, epub.percent());
   epub.draw(display.getFrameBuffer(), display.getDisplayWidth(), display.getDisplayHeight(),
             display.getDisplayWidthBytes());
+  if (toolbar) {
+    screen.target().fill(rect(0, 0, screenWidth(), kBookToolbar - 2), Paint::solid(Color::White));
+    toolbarButton(screen, rect(16, 8, 120, 44), "Cancel", false);
+    toolbarButton(screen, rect(screenWidth() - 256, 8, 240, 44), removeHighlight ? "Remove highlight" : "Highlight", true);
+  } else if (epub.bookmarked()) {  // a ribbon beside the percentage
+    const int x = screenWidth() - kReaderMargin - 92;
+    screen.target().fill(rect(x, 14, 16, 28), Paint::solid(Color::Black));
+    screen.target().fill(rect(x + 5, 36, 6, 6), Paint::solid(Color::White));
+  }
   if (epub.error()) drawNotice(screen, kIconBookOpen, "Can't show this", epub.error());
+}
+
+void renderBookMenu(UiApp::ScreenType& screen) {
+  char note[8];
+  snprintf(note, sizeof note, "%d%%", epub.percent());
+  drawHeader(screen, "Book", note);
+  static char chapter[kTitleLen], marks[32], highlights[48];
+  const int at = epub.tocCurrent();
+  copyDisplay(chapter, epub.tocCount() == 0 ? "none in this book" : epub.tocTitle(at < 0 ? 0 : at), sizeof chapter);
+  snprintf(marks, sizeof marks, "%d saved", static_cast<int>(epub.marks(kBookmarks).size()));
+  const int waiting = outboxCount();
+  const int saved = static_cast<int>(epub.marks(kHighlights).size());
+  if (waiting) snprintf(highlights, sizeof highlights, "%d saved, %d waiting for iPhone", saved, waiting);
+  else snprintf(highlights, sizeof highlights, "%d saved", saved);
+  drawCards(screen, 6, kHeaderHeight + 16, [&](int i) {
+    Card c;
+    c.title = i == 0   ? "Contents"
+              : i == 1 ? (epub.bookmarked() ? "Remove bookmark" : "Bookmark this page")
+              : i == 2 ? "Bookmarks"
+              : i == 3 ? "Highlights"
+              : i == 4 ? "Go to"
+                       : "Text settings";
+    c.sub = i == 0 ? chapter : i == 2 ? marks : i == 3 ? highlights : nullptr;
+    return c;
+  });
+}
+
+void renderBookList(UiApp::ScreenType& screen) {
+  const char* head = bookListKind == BookListKind::Contents    ? "Contents"
+                     : bookListKind == BookListKind::Bookmarks ? "Bookmarks"
+                     : bookListKind == BookListKind::Highlights ? "Highlights"
+                                                                : "Go to";
+  drawHeader(screen, head, nullptr);
+  const int count = bookListCount();
+  if (count == 0) {
+    drawNotice(screen, kIconBookOpen, "Nothing here yet",
+               bookListKind == BookListKind::Contents    ? "This book has no table of contents."
+               : bookListKind == BookListKind::Bookmarks ? "Tap the top right of a page to bookmark it."
+                                                         : "Touch and hold a sentence on a page to highlight it.");
+    return;
+  }
+  static char title[96];
+  drawCards(screen, count, kHeaderHeight + 16, [&](int i) {
+    Card c;
+    if (bookListKind == BookListKind::Contents) {
+      const int indent = std::min(epub.tocDepth(i), 3) * 3;
+      memset(title, ' ', indent);
+      copyDisplay(title + indent, epub.tocTitle(i), sizeof title - indent);
+    } else if (bookListKind == BookListKind::GoTo) {
+      if (i == 0) copyStr(title, "Start", sizeof title);
+      else snprintf(title, sizeof title, "%d%%", i * 10);
+    } else {
+      copyDisplay(title, bookMarks[i].text.c_str(), sizeof title);
+      c.sub = i == armedMark ? "Tap again to delete" : "Hold to delete";
+    }
+    c.title = title;
+    return c;
+  });
+}
+
+void renderBookStyle(UiApp::ScreenType& screen) {
+  drawHeader(screen, "Text settings", nullptr);
+  static const char* const sizes[] = {"Extra small", "Small", "Medium", "Large", "Extra large"};
+  static const char* const spacing[] = {"Tight", "Normal", "Wide"};
+  static const char* const margins[] = {"Narrow", "Normal", "Wide"};
+  drawCards(screen, 4, kHeaderHeight + 16, [&](int i) {
+    Card c;
+    c.title = i == 0 ? "Text size" : i == 1 ? "Line spacing" : i == 2 ? "Margins" : "Alignment";
+    c.sub = i == 0   ? sizes[readerStyle.size % 5]
+            : i == 1 ? spacing[readerStyle.spacing % 3]
+            : i == 2 ? margins[readerStyle.margins % 3]
+                     : (readerStyle.justify ? "Justified" : "Left");
+    return c;
+  });
 }
 
 void renderAppList(UiApp::ScreenType& screen) {
@@ -1872,10 +2083,10 @@ void screenFn(UiApp::ScreenType& screen, void*) {
     case View::Home: renderHome(screen); break;
     case View::DashSettings: renderDashSettings(screen); break;
     case View::Books: renderBooks(screen); break;
-    case View::Book:
-      if (bookIsEpub) renderEpub(screen);
-      else renderPager(screen);
-      break;
+    case View::Book: renderEpub(screen); break;
+    case View::BookMenu: renderBookMenu(screen); break;
+    case View::BookList: renderBookList(screen); break;
+    case View::BookStyle: renderBookStyle(screen); break;
     case View::Detail:
     case View::AppText: renderPager(screen); break;
     case View::AppList: renderAppList(screen); break;
@@ -2009,8 +2220,25 @@ void openPowerMenu() {
 }
 
 void longPress(float nx, float ny) {
-  if (view != View::Launcher) return;
   const freeink::ui::Point p = freeink::ui::touchToLogical(app->device(), nx, ny);
+  if (view == View::App) {
+    lua.hold(p.x, p.y);
+    afterLua();
+    return;
+  }
+  if (view == View::Book) return holdOnPage(p.x, p.y);
+  const bool markList = view == View::BookList && (bookListKind == BookListKind::Bookmarks ||
+                                                   bookListKind == BookListKind::Highlights);
+  if (markList) {
+    const int top = kHeaderHeight + 16, pitch = kRowHeight + kRowGap;
+    if (p.y < top || (p.y - top) % pitch >= kRowHeight) return;
+    const int i = listTop + (p.y - top) / pitch;
+    if (i >= bookListCount()) return;
+    armedMark = sel = i;
+    redraw();
+    return;
+  }
+  if (view != View::Launcher) return;
   const int top = 108, pitch = kRowHeight + kRowGap;
   if (p.y < top || (p.y - top) % pitch >= kRowHeight) return;
   const int i = listTop + (p.y - top) / pitch;
@@ -2050,6 +2278,9 @@ void activate(int i) {
       break;
     }
     case View::Books: openBook(i); break;
+    case View::BookMenu:
+    case View::BookList:
+    case View::BookStyle: activateBook(i); break;
     case View::Store: installFromStore(i); break;
     case View::Wifi: chooseNetwork(i); break;
     case View::DeleteApp: confirmDelete(i == 0); break;
@@ -2118,7 +2349,7 @@ void move(int delta) {
       return;
     case View::Light: adjustLight(delta * 10); return;
     case View::Home: return;  // the dashboard has nothing to scroll yet
-    case View::Book:
+    case View::Book: epubTurn(delta); return;
     case View::Detail:
     case View::AppText:
       if (delta < 0) pagerPrev();
@@ -2141,7 +2372,8 @@ void move(int delta) {
 
 void handleTap(float nx, float ny) {
   const freeink::ui::Point p = freeink::ui::touchToLogical(app->device(), nx, ny);
-  if (view != View::Home && p.y < kHeaderHeight && p.x < screenWidth() / 3) {
+  const int backHeight = view == View::Book ? kBookToolbar : kHeaderHeight;
+  if (view != View::Home && p.y < backHeight && p.x < screenWidth() / 3) {
     goBack();  // the header arrow
   } else if (view == View::Keyboard) {
     const auto result = keyboard.tap(p.x, p.y);
@@ -2150,7 +2382,9 @@ void handleTap(float nx, float ny) {
   } else if (view == View::App) {
     lua.tap(p.x, p.y);
     afterLua();
-  } else if (view == View::Book || view == View::AppText || view == View::Detail) {
+  } else if (view == View::Book) {
+    tapOnPage(p.x, p.y);
+  } else if (view == View::AppText || view == View::Detail) {
     if (p.x < screenWidth() / 2) pagerPrev();
     else pagerNext();
   } else {
@@ -2228,6 +2462,7 @@ void handleIncoming() {
       // The phone's ping says it can fetch for us; an update that failed can run now.
       if (relayAvailable() && !dashProblem.empty()) dashPending = true;
       sendHello();
+      sendHighlight();
       // The phone asks once it is listening, so it cannot have missed this.
       if (appOpen) sendAppEvent("app_open", lua.info());
     }
@@ -2248,11 +2483,17 @@ void handleIncoming() {
       }
     }
     if (r.netTest) testWifi();
+    if (r.hlAck) {
+      if (r.hlOk) {
+        outboxRemove(r.hlAck);
+        sendHighlight();  // the next one
+      }
+      if (view == View::BookMenu) redraw();
+    }
     if (r.filesChanged) {
       refreshBooks();
-      if (view == View::Book && bookIsEpub) {  // the open book may have been replaced
-        epub.open(bookFile);
-        if (busyTitle) endBusy();
+      if (view == View::Book) {  // the open book may have been replaced
+        reopenBook();
         redraw();
       }
       if (view == View::Books && sel >= bookCount) sel = 0;
@@ -2302,12 +2543,22 @@ void setup() {
   {
     Preferences p;
     if (p.begin("x4", true)) {
+      readerStyle.size = p.getInt("rsize", readerStyle.size);
+      readerStyle.spacing = p.getInt("rspace", readerStyle.spacing);
+      readerStyle.margins = p.getInt("rmargin", readerStyle.margins);
+      readerStyle.justify = p.getInt("rjust", 1) != 0;
+      p.end();
+    }
+  }
+  {
+    Preferences p;
+    if (p.begin("x4", true)) {
       copyStr(lastBook, p.getString("lastbook", "").c_str(), kBookLen);
       p.end();
     }
   }
   epub.setBusy([] { showBusy("Books", "Preparing the next chapter..."); });
-  if (sdOk) SdMan.remove("/brief/today");  // the morning brief was removed in 0.4.1
+  if (sdOk) SdMan.remove("/brief/today");  // the morning brief was removed in 0.5.1
   loadDashCache();                  // the last weather at once
   dashPending = false;              // fetched by Update now, or when it is three hours old
   lastActivityMs = millis();
@@ -2364,7 +2615,9 @@ void loop() {
   while (xQueueReceive(inputQueue, &ev, 0) == pdTRUE) handleInput(ev);
 
   // Give the reader's memory back once the book is left (the power menu returns to it).
-  if (epub.isOpen() && view != View::Book && view != View::PowerMenu) epub.close();
+  const bool inBook = view == View::Book || view == View::BookMenu || view == View::BookList ||
+                      view == View::BookStyle || view == View::PowerMenu;
+  if (epub.isOpen() && !inBook) epub.close();
   drawIfDirty();
   if (view == View::Home && !busyTitle && dashConfigured()) {
     if (millis() - dashTriedAt > kDashEveryMs && dashTriedAt) dashPending = true;

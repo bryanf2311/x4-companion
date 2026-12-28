@@ -20,7 +20,7 @@ BOOKSRC="$BOOK/src/FreeInkBook.cpp $BOOK/src/epub/*.cpp $BOOK/src/text/*.cpp $BO
 for f in $LUA/*.c; do cc -g -O1 $SAN -c "$f" -o "$OUT/lua_$(basename "$f" .c).o"; done
 c++ -std=gnu++20 -g -O1 $SAN -Wall -Istubs -I../src -I$UI/include -I$LUA \
   -I../.pio/libdeps/x4pro/ArduinoJson/src $BOOKINC \
-  sim.cpp crypto_host.cpp ../src/pager.cpp ../src/protocol.cpp ../src/text.cpp ../src/bundle.cpp ../src/luaapp.cpp ../src/keyboard.cpp ../src/relay.cpp ../src/dashboard.cpp ../src/reader.cpp $BOOKSRC \
+  sim.cpp crypto_host.cpp ../src/pager.cpp ../src/protocol.cpp ../src/text.cpp ../src/bundle.cpp ../src/luaapp.cpp ../src/keyboard.cpp ../src/relay.cpp ../src/dashboard.cpp ../src/reader.cpp ../src/notes.cpp $BOOKSRC \
   $UI/src/FreeInkUI.cpp "$OUT"/lua_*.o "$OUT"/book_*.o -l:libcrypto.so.3 -pthread -o "$OUT/sim"
 "$OUT/sim" "$OUT"
 echo "Screens are in $OUT"

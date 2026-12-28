@@ -5,7 +5,7 @@
 
 Packs and signs apps/<id>, installs it with the firmware's own code, runs it and
 saves a PNG. With no steps it takes one screenshot of the first screen. Steps:
-shot, left, right, back, tap:X,Y, 'msg:{"text":"hi"}', connected, disconnected,
+shot, left, right, back, tap:X,Y, hold:X,Y, 'msg:{"text":"hi"}', connected, disconnected,
 wait:MS. Needs the signing key, and one `pio run -e x4pro` beforehand.
 """
 import shutil

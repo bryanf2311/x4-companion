@@ -32,6 +32,7 @@ enum DeviceEvent {
     case netRequest(id: Int, url: String, max: Int)
     case netAck(id: Int, seq: Int)
     case netCancel(id: Int)
+    case highlight(DeviceHighlight)
     case disconnected
 }
 
@@ -369,6 +370,14 @@ final class BLEClient: NSObject, ObservableObject {
             eventSink.yield(.netAck(id: object["id"] as? Int ?? 0, seq: object["seq"] as? Int ?? 0))
         case "netcancel":
             eventSink.yield(.netCancel(id: object["id"] as? Int ?? 0))
+        case "highlight":
+            guard let number = object["id"] as? Int, let text = object["text"] as? String else { break }
+            eventSink.yield(.highlight(DeviceHighlight(id: number,
+                                                       title: object["title"] as? String ?? "",
+                                                       author: object["author"] as? String ?? "",
+                                                       category: object["cat"] as? String ?? "books",
+                                                       text: text,
+                                                       at: object["at"] as? Int ?? 0)))
         case "wifistate":
             eventSink.yield(.wifiState(ok: object["ok"] as? Bool ?? false,
                                        message: object["msg"] as? String ?? ""))

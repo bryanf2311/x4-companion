@@ -69,7 +69,7 @@ Names may contain only letters, digits, `.`, `-` and `_`.
 ### `dash`: home screen settings
 `{"t":"dash","time":1798416000,"offset":-21600,"town":{"name":"Austin, TX","lat":30.27,"lon":-97.74}}`.
 Every field is optional. `time` is Unix seconds and `offset` the time zone in seconds east of UTC.
-A `code` field from older iPhone apps is accepted and ignored since 0.4.1. Needs firmware 0.4.0 or later.
+A `code` field from older iPhone apps is accepted and ignored since 0.5.1. Needs firmware 0.4.0 or later.
 The `hello` event also carries `town`.
 
 ## Device to phone
@@ -84,9 +84,18 @@ Sent on connect and in reply to `ping`:
 ### `event` (tap)
 When you tap a list row on the X4 (the iPhone app only logs it since 0.3.8): `{"t":"event","app":"ai","item":"work"}`.
 
+### `highlight` (event) and `hl_ack`
+A passage highlighted in Books, sent when it is made and after each `ping`:
+```json
+{"t":"highlight","id":123,"title":"Book","author":"Name","cat":"books","text":"The passage.","at":1798416000}
+```
+`cat` is `books` or `articles`; `at` is left out if the clock is not set. The phone answers
+`{"t":"hl_ack","id":123,"ok":true}`, which has no reply. With `ok` true the X4 drops the highlight
+from its queue and sends the next one; with `ok` false it keeps it for later.
+
 ## Device behavior
 
-- Left and Right move the selection, turn pages, or change the light. Tapping a row opens it. In a book, tap the left half for the previous page and the right half for the next.
+- Left and Right move the selection, turn pages, or change the light. Tapping a row opens it. In a book, tap the left third for the previous page, the right third for the next and the middle for the book menu; hold a paragraph to highlight it.
 - Home pad: goes to the launcher. A swipe right or a tap on the header arrow goes back one level.
 - Power: a click sleeps (the power button wakes it). Hold for 0.7 s for a menu with Restart, Power off and Cancel. On USB power, Power off sleeps instead.
 - Reading progress is saved per book on the SD card.

@@ -40,8 +40,12 @@ def book(name, chapters, extra=()):
                    '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="u">'
                    '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="u">x</dc:identifier>'
                    f'<dc:title>A Test Book</dc:title><dc:language>en</dc:language></metadata><manifest>{items}'
+                   '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
                    '<item id="s" href="s.css" media-type="text/css"/><item id="p" href="bars.png" media-type="image/png"/>'
                    f'</manifest><spine>{refs}</spine></package>')
+        links = "".join(f'<li><a href="c{i}.xhtml">Chapter {i + 1}</a></li>' for i in (0, len(chapters) - 1))
+        z.writestr("O/nav.xhtml", '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml" '
+                   f'xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol>{links}</ol></nav></body></html>')
         z.writestr("O/s.css", ".c { text-align: center; font-style: italic }")
         z.writestr("O/bars.png", png(200, 80))
         for i, body in enumerate(chapters):
