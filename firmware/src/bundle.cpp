@@ -19,9 +19,11 @@ constexpr char kStaging[] = "/apps/.new";
 
 struct Entry {
   char name[41];
-  const uint8_t* data;
+  uint32_t offset;  // where the entry's data starts in the bundle file
   uint32_t size;
 };
+
+constexpr size_t kCopyChunk = 1024;
 
 uint32_t le(const uint8_t* p, int n) {
   uint32_t v = 0;
@@ -32,6 +34,10 @@ uint32_t le(const uint8_t* p, int n) {
 bool fail(char* err, size_t cap, const char* why) {
   snprintf(err, cap, "%s", why);
   return false;
+}
+
+bool readAt(FsFile& f, size_t at, uint8_t* dst, size_t n) {
+  return f.seekSet(at) && f.read(dst, n) == static_cast<int>(n);
 }
 
 bool validEntryName(const char* n) {
@@ -62,7 +68,8 @@ bool parseManifest(const uint8_t* data, size_t n, AppInfo& out) {
   return true;
 }
 
-bool writeEntry(const Entry& e) {
+// Copies one entry from the bundle file to its place in the staging folder, in chunks.
+bool writeEntry(FsFile& bundle, const Entry& e) {
   char path[96];
   snprintf(path, sizeof path, "%s/%s", kStaging, e.name);
   char* slash = strrchr(path, '/');
@@ -71,7 +78,14 @@ bool writeEntry(const Entry& e) {
   *slash = '/';
   FsFile f = SdMan.open(path, O_WRONLY | O_CREAT | O_TRUNC);
   if (!f) return false;
-  const bool ok = f.write(e.data, e.size) == e.size;
+  bool ok = bundle.seekSet(e.offset);
+  uint8_t buf[kCopyChunk];
+  uint32_t done = 0;
+  while (ok && done < e.size) {
+    const size_t n = std::min<size_t>(sizeof buf, e.size - done);
+    ok = bundle.read(buf, n) == static_cast<int>(n) && f.write(buf, n) == n;
+    done += static_cast<uint32_t>(n);
+  }
   f.close();
   return ok;
 }
@@ -123,34 +137,75 @@ bool installBundle(const char* path, char* err, size_t cap) {
     f.close();
     return fail(err, cap, "bundle size out of range");
   }
-  std::vector<uint8_t> b(size);
-  const bool readOk = f.read(b.data(), size) == static_cast<int>(size);
-  f.close();
-  if (!readOk) return fail(err, cap, "could not read bundle");
-
-  if (memcmp(&b[size - 4], "XTE1", 4) != 0) return fail(err, cap, "not an .xte file");
-  const size_t sigLen = le(&b[size - 6], 2);
-  if (sigLen == 0 || sigLen + 6 >= size) return fail(err, cap, "not signed");
+  // The last 6 bytes: signature length (uint16) and "XTE1".
+  uint8_t tail[6];
+  if (!f.seekSet(size - 6) || f.read(tail, sizeof tail) != static_cast<int>(sizeof tail)) {
+    f.close();
+    return fail(err, cap, "could not read bundle");
+  }
+  if (memcmp(&tail[2], "XTE1", 4) != 0) {
+    f.close();
+    return fail(err, cap, "not an .xte file");
+  }
+  const size_t sigLen = le(&tail[0], 2);
+  if (sigLen == 0 || sigLen > 128 || sigLen + 6 >= size) {
+    f.close();
+    return fail(err, cap, "not signed");
+  }
   const size_t zipLen = size - 6 - sigLen;
+  uint8_t sig[128];
+  if (!readAt(f, zipLen, sig, sigLen)) {
+    f.close();
+    return fail(err, cap, "could not read bundle");
+  }
+  // The signature covers the zip part; hash it in chunks, the bundle may be up to 10 MB.
   uint8_t hash[32];
   Sha256 sha;
-  sha.update(b.data(), zipLen);
+  uint8_t buf[kCopyChunk];
+  size_t hashed = 0;
+  if (!f.seekSet(0)) {
+    f.close();
+    return fail(err, cap, "could not read bundle");
+  }
+  while (hashed < zipLen) {
+    const size_t n = std::min<size_t>(sizeof buf, zipLen - hashed);
+    if (f.read(buf, n) != static_cast<int>(n)) {
+      f.close();
+      return fail(err, cap, "could not read bundle");
+    }
+    sha.update(buf, n);
+    hashed += n;
+  }
   sha.finish(hash);
-  if (!verifySignature(hash, &b[zipLen], sigLen)) return fail(err, cap, "signature is not valid");
+  if (!verifySignature(hash, sig, sigLen)) {
+    f.close();
+    return fail(err, cap, "signature is not valid");
+  }
 
+  // Walk the zip's local headers; the data of each entry stays in the bundle file.
   std::vector<Entry> entries;
-  for (size_t at = 0; at + 30 <= zipLen && le(&b[at], 4) == 0x04034b50;) {
-    const uint32_t flags = le(&b[at + 6], 2), method = le(&b[at + 8], 2), stored = le(&b[at + 18], 4);
-    const uint32_t nameLen = le(&b[at + 26], 2), extraLen = le(&b[at + 28], 2);
+  for (size_t at = 0; at + 30 <= zipLen;) {
+    uint8_t hdr[30];
+    if (!readAt(f, at, hdr, sizeof hdr) || le(&hdr[0], 4) != 0x04034b50) break;
+    const uint32_t flags = le(&hdr[6], 2), method = le(&hdr[8], 2), stored = le(&hdr[18], 4);
+    const uint32_t nameLen = le(&hdr[26], 2), extraLen = le(&hdr[28], 2);
     const size_t data = at + 30 + nameLen + extraLen;
     if (method != 0 || (flags & 8) || nameLen > 40 || data > zipLen || stored > zipLen - data) {
+      f.close();
       return fail(err, cap, "unsupported bundle");
     }
     Entry e{};
-    memcpy(e.name, &b[at + 30], nameLen);
-    e.data = &b[data];
+    if (!readAt(f, at + 30, reinterpret_cast<uint8_t*>(e.name), nameLen)) {
+      f.close();
+      return fail(err, cap, "could not read bundle");
+    }
+    e.name[nameLen] = '\0';
+    e.offset = static_cast<uint32_t>(data);
     e.size = stored;
-    if (!validEntryName(e.name)) return fail(err, cap, "bad file name in bundle");
+    if (!validEntryName(e.name)) {
+      f.close();
+      return fail(err, cap, "bad file name in bundle");
+    }
     entries.push_back(e);
     at = data + stored;
   }
@@ -163,10 +218,15 @@ bool installBundle(const char* path, char* err, size_t cap) {
   };
   const Entry* manifest = find("manifest.json");
   AppInfo info;
-  if (!manifest || manifest->size > 1024 || !parseManifest(manifest->data, manifest->size, info)) {
+  uint8_t manifestData[1024];
+  if (!manifest || manifest->size > sizeof manifestData ||
+      !readAt(f, manifest->offset, manifestData, manifest->size) ||
+      !parseManifest(manifestData, manifest->size, info)) {
+    f.close();
     return fail(err, cap, "bad manifest");
   }
   if (!find("main.lua") || !find("icon.bin") || (info.phone && !find("phone.js"))) {
+    f.close();
     return fail(err, cap, "bundle is incomplete");
   }
 
@@ -174,11 +234,13 @@ bool installBundle(const char* path, char* err, size_t cap) {
   if (SdMan.exists(kStaging)) SdMan.removeDir(kStaging);
   SdMan.mkdir(kStaging);
   for (const Entry& e : entries) {
-    if (!writeEntry(e)) {
+    if (!writeEntry(f, e)) {
+      f.close();
       SdMan.removeDir(kStaging);
       return fail(err, cap, "could not write to the SD card");
     }
   }
+  f.close();
   char target[48];
   snprintf(target, sizeof target, "/apps/%s", info.id);
   if (SdMan.exists(target)) SdMan.removeDir(target);

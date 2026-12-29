@@ -1,0 +1,1 @@
+{"id":"one-year-bible","name":"One Year Bible","version":"1.1.0","type":"phone","api":1,"description":"The One Year Bible, New Living Translation: 365 daily readings in the order of the book, with the footnotes under each day. The whole book is in the app. The iPhone sends today's date so the X4 can open today's reading.","permissions":["storage","phone"]}

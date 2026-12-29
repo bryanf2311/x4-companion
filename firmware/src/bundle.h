@@ -6,7 +6,7 @@
 namespace companion {
 
 constexpr int kMaxInstalled = 12;
-constexpr size_t kMaxBundle = 128 * 1024;
+constexpr size_t kMaxBundle = 10 * 1024 * 1024;
 constexpr char kIncomingBundle[] = "/apps/.incoming.xte";
 
 enum Permission : uint8_t { PermNet = 1, PermPhone = 2, PermStorage = 4, PermBooks = 8 };

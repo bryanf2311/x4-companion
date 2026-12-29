@@ -41,7 +41,7 @@ everything in `apps/`, so keep unfinished apps elsewhere. To release a change,
 
 ## Limits
 
-Bundle 128 KB, app memory 256 KB, saved data 4 KB, `http.get` 16 KB, a message to
+Bundle 10 MB, app memory 256 KB, saved data 4 KB, `http.get` 16 KB, a message to
 or from the phone 1 KB. No `require`, `io` or `os`, so there is no clock on the
 X4: ask the phone for the time.
 

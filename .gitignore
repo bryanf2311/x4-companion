@@ -12,3 +12,4 @@ X4Companion.xcodeproj/
 .DS_Store
 web/*.bin
 __pycache__/
+apps/one-year-bible/assets/

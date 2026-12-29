@@ -11,7 +11,7 @@ This is the contract shared by the firmware, the iPhone app and the store server
 "XTE1"
 ```
 
-At most 131072 bytes. Entry names are relative, `[A-Za-z0-9._/-]`, no `..`, no leading `/`, at most 40 characters.
+At most 10 MB (10485760 bytes). Entry names are relative, `[A-Za-z0-9._/-]`, no `..`, no leading `/`, at most 40 characters.
 
 | Entry | Required | Content |
 |---|---|---|
@@ -20,6 +20,7 @@ At most 131072 bytes. Entry names are relative, `[A-Za-z0-9._/-]`, no `..`, no l
 | `phone.js` | if `type` is `phone` | runs inside the iPhone app |
 | `icon.bin` | yes | 48x48 image |
 | `assets/*.bin` | no | more images |
+| `assets/*.txt` | no | text the app reads with `assets.read` |
 
 Image format: `uint16 width, uint16 height` (little-endian), then rows of 1-bit pixels, MSB first, each row padded to a whole byte. A set bit is ink.
 
@@ -56,6 +57,8 @@ The screen is 480 x 800, white when `draw()` starts. Drawing functions work only
 | `files.write(name, text)`, `files.append(name, text)` | permission `storage`; writes to this app's own folder `/apps-data/<id>/`. Names: letters, digits, `. - _`, 40 characters at most. Text at most 64 KB per call. Returns `true`. |
 | `files.read(name)` | permission `storage`; returns the file's text, or `nil` if it does not exist. At most 64 KB. |
 | `books.write(name, text)`, `books.append(name, text)` | permission `books`; writes `/books/<name>`, which shows in the Books app. Name must end in `.txt` or `.md`. A book is at most 4 MB. |
+
+`assets.read(name)`: no permission. Returns the text of a file the bundle carries, such as `"assets/data.txt"`, or `nil`. At most 64 KB per call, like `files.read`. Read-only.
 
 Libraries: basic functions, `string`, `table`, `math`, `utf8`. No `io`, `os`, `require`, `load`, `dofile`. An app is stopped if it uses more than 256 KB of memory or runs too long in one callback.
 

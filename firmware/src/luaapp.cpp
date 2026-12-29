@@ -453,6 +453,22 @@ struct LuaApi {
     return readText(L, path);
   }
 
+  // Read-only: a file the app's bundle carries (entries such as "assets/data.txt").
+  // No permission needed; same 64 KB limit as files.read. nil if the file is not there.
+  static int assetsRead(lua_State* L) {
+    const char* name = luaL_checkstring(L, 1);
+    const size_t n = strlen(name);
+    bool ok = n > 0 && n <= 40 && name[0] != '/' && !strstr(name, "..");
+    for (const char* p = name; ok && *p; ++p) {
+      const unsigned char c = static_cast<unsigned char>(*p);
+      ok = isalnum(c) || c == '.' || c == '-' || c == '_' || c == '/';
+    }
+    if (!ok) return luaL_error(L, "asset names are relative paths such as assets/data.txt");
+    char path[96];
+    snprintf(path, sizeof path, "/apps/%s/%s", app(L).info_.id, name);
+    return readText(L, path);
+  }
+
   static int booksWriteOrAppend(lua_State* L, bool append) {
     require(L, PermBooks, "books");
     const char* name = luaL_checkstring(L, 1);
@@ -513,6 +529,8 @@ struct LuaApi {
     table(L, "files", fileFns);
     static const luaL_Reg bookFns[] = {{"write", booksWrite}, {"append", booksAppend}, {nullptr, nullptr}};
     table(L, "books", bookFns);
+    static const luaL_Reg assetFns[] = {{"read", assetsRead}, {nullptr, nullptr}};
+    table(L, "assets", assetFns);
   }
 };
 

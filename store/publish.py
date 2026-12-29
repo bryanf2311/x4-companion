@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT = Path(os.environ.get("X4_STORE_DIR", "~/x4-store-public")).expanduser()
 KEY = Path(os.environ.get("X4_SIGNING_KEY", "~/.config/x4-store/signing.pem")).expanduser()
 PIO = os.environ.get("PIO", str(Path("~/.venvs/fw/bin/pio").expanduser()))
-ENTRY = re.compile(r"^(manifest\.json|main\.lua|phone\.js|icon\.bin|assets/[A-Za-z0-9._-]+\.bin)$")
+ENTRY = re.compile(r"^(manifest\.json|main\.lua|phone\.js|icon\.bin|assets/[A-Za-z0-9._-]+\.(bin|txt))$")
 
 
 def sign(data):
@@ -96,8 +96,8 @@ def bundle(folder):
     data = raw.getvalue()
     sig = sign(data)
     out = data + sig + len(sig).to_bytes(2, "little") + b"XTE1"
-    if len(out) > 131072:
-        sys.exit(f"{folder.name}: bundle is larger than 128 KB")
+    if len(out) > 10 * 1024 * 1024:
+        sys.exit(f"{folder.name}: bundle is larger than 10 MB")
     return out
 
 

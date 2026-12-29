@@ -31,7 +31,7 @@ struct AppManifest: Decodable {
 
 /// A verified `.xte` bundle: a STORED zip followed by its signature.
 struct XteBundle {
-    static let maxSize = 131072
+    static let maxSize = 10 * 1024 * 1024
 
     let manifest: AppManifest
     let phoneScript: String?
